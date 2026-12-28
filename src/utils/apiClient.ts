@@ -6,6 +6,7 @@ import type {
   SanitizedApiLogEntry,
   SheetDataPayload,
   ZohoDataCenterCode,
+  ZohoOAuthDiagnostic,
   ZohoPublicConfigStatus,
 } from '../types';
 
@@ -209,11 +210,24 @@ export async function fetchOAuthAuthorizeUrl(): Promise<{ url: string; redirectU
   return apiRequest('/api/oauth/url');
 }
 
-export async function revealRefreshToken(
-  password: string,
-): Promise<{ ok: boolean; refreshToken: string; source: 'env' | 'runtime' }> {
+export async function revealRefreshToken(password: string): Promise<{
+  ok: boolean;
+  refreshToken: string;
+  source: 'oauth-callback' | 'env' | 'runtime';
+  validated?: boolean;
+  dataCenter?: ZohoDataCenterCode;
+  tokenLength?: number;
+  segmentCount?: number;
+  matchesEnvSecret?: boolean;
+}> {
   return apiRequest('/api/zoho/refresh-token/reveal', {
     method: 'POST',
     body: JSON.stringify({ password }),
+  });
+}
+
+export async function diagnoseZohoOAuth(): Promise<ZohoOAuthDiagnostic> {
+  return apiRequest('/api/zoho/oauth/diagnose', {
+    method: 'POST',
   });
 }

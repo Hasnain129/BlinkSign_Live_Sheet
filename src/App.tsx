@@ -15,7 +15,6 @@ import {
   RefreshCw,
   ScrollText,
   Search,
-  Settings,
   Table2,
   Users,
   WifiOff,
@@ -25,12 +24,10 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebas
 import { AccessGate } from './components/AccessGate';
 import { ApiLogsPanel } from './components/ApiLogsPanel';
 import { CommentsAccessModal } from './components/CommentsAccessModal';
-import { ConnectionSettings } from './components/ConnectionSettings';
 import { ColumnNameModal, DeleteColumnModal } from './components/CustomColumnModal';
 import { SpreadsheetGrid } from './components/SpreadsheetGrid';
 import { auth, extractFirestoreErrorMessage, googleProvider } from './lib/firebase';
 import type {
-  AppView,
   BootstrapMode,
   BulkJobSnapshot,
   CellRange,
@@ -39,7 +36,6 @@ import type {
   ConnectionStatus,
   CustomCellDoc,
   CustomColumnDef,
-  DataCenterOption,
   IndexedDisplayRow,
   SanitizedApiLogEntry,
   SheetDataPayload,
@@ -95,9 +91,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [bootstrapMode, setBootstrapMode] = useState<BootstrapMode>('needs-setup');
-  const [dataCenters, setDataCenters] = useState<DataCenterOption[]>([]);
 
-  const [activeView, setActiveView] = useState<AppView>('sheet');
   const [configStatus, setConfigStatus] = useState<ZohoPublicConfigStatus | null>(null);
   const [sheetData, setSheetData] = useState<SheetDataPayload | null>(null);
   const [jobState, setJobState] = useState<BulkJobSnapshot | null>(null);
@@ -192,7 +186,6 @@ export default function App() {
         const state = await fetchAuthState();
         if (!active) return;
         setBootstrapMode(state.bootstrapMode);
-        setDataCenters(state.dataCenters);
         setAuthenticated(state.authenticated);
       } catch {
         // Keep unauthenticated state
@@ -522,7 +515,6 @@ export default function App() {
   useEffect(() => {
     if (!authenticated) return;
     let active = true;
-    setActiveView('sheet');
 
     (async () => {
       try {
@@ -625,17 +617,8 @@ export default function App() {
     setConfigStatus(null);
     setSyncError(null);
     setConnectionStatus('disconnected');
-    setActiveView('sheet');
     const state = await fetchAuthState().catch(() => null);
     if (state) setBootstrapMode(state.bootstrapMode);
-  };
-
-  const handleConfigSavedAndSync = (nextStatus: ZohoPublicConfigStatus) => {
-    setConfigStatus(nextStatus);
-    setActiveView('sheet');
-    if (nextStatus.configured) {
-      void syncData('manual');
-    }
   };
 
   const handleClearLogs = async () => {
@@ -1048,28 +1031,9 @@ export default function App() {
         </div>
 
         <nav className="hidden md:flex items-center gap-5 text-xs font-medium text-slate-600 shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveView('sheet')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors ${
-              activeView === 'sheet'
-                ? 'border-[#188038] text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
+          <span className="py-1 whitespace-nowrap shrink-0 border-b-2 border-[#188038] text-slate-900">
             Spreadsheet
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveView('settings')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors ${
-              activeView === 'settings'
-                ? 'border-[#188038] text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            Connection Settings
-          </button>
+          </span>
           {configStatus?.viewUrl && (
             <a
               href={configStatus.viewUrl}
@@ -1100,15 +1064,6 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveView((v) => (v === 'settings' ? 'sheet' : 'settings'))}
-            className="md:hidden h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:bg-[#f1f3f4] rounded-md whitespace-nowrap"
-            aria-label="Connection Settings"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
             onClick={() => void handleLockApp()}
             className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 border border-[#dadce0] rounded-md hover:bg-[#f8f9fa] transition-colors whitespace-nowrap shrink-0"
             title="Lock application and clear session"
@@ -1119,16 +1074,7 @@ export default function App() {
         </div>
       </header>
 
-      {activeView === 'settings' ? (
-        <ConnectionSettings
-          configStatus={configStatus}
-          dataCenters={dataCenters}
-          hasData={Boolean(sheetData)}
-          onBackToSheet={() => setActiveView('sheet')}
-          onConfigSavedAndSync={handleConfigSavedAndSync}
-        />
-      ) : (
-        <>
+      <>
           {/* Spreadsheet Toolbar */}
           <div className="shrink-0 min-h-[44px] px-3 py-1.5 border-b border-[#e2e5e9] bg-[#f8f9fa] flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1403,13 +1349,6 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveView('settings')}
-                  className="font-semibold underline whitespace-nowrap"
-                >
-                  Check settings
-                </button>
-                <button
-                  type="button"
                   onClick={() => setSyncError(null)}
                   className="hover:opacity-75"
                   aria-label="Dismiss error"
@@ -1485,17 +1424,10 @@ export default function App() {
               <h2 className="text-base font-semibold text-slate-900 mb-1">
                 Connect Zoho Analytics to load live data
               </h2>
-              <p className="text-sm text-slate-600 max-w-md mb-5">
-                Missing required credentials: {configStatus.missingFields.join(', ')}. Once
-                configured, Zoho Live Sheet will automatically synchronize every 90 minutes.
+              <p className="text-sm text-slate-600 max-w-md">
+                Missing required credentials: {configStatus.missingFields.join(', ')}. Ask your
+                administrator to configure Zoho Analytics server environment variables.
               </p>
-              <button
-                type="button"
-                onClick={() => setActiveView('settings')}
-                className="h-9 px-4 text-xs font-medium text-white bg-[#188038] hover:bg-[#137333] rounded-md"
-              >
-                Open Connection Settings
-              </button>
             </div>
           ) : !sheetData && connectionStatus === 'error' ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-white">
@@ -1518,13 +1450,6 @@ export default function App() {
                   className="h-9 px-4 text-xs font-medium text-slate-700 border border-[#dadce0] rounded-md hover:bg-[#f8f9fa]"
                 >
                   View API Logs
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveView('settings')}
-                  className="h-9 px-4 text-xs font-medium text-slate-700 border border-[#dadce0] rounded-md hover:bg-[#f8f9fa]"
-                >
-                  Connection Settings
                 </button>
               </div>
             </div>
@@ -1672,7 +1597,6 @@ export default function App() {
             </div>
           </footer>
         </>
-      )}
 
       {/* Custom Column Modals */}
       {showAddColumnModal && (

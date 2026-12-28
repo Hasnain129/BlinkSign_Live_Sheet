@@ -7,6 +7,7 @@ const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CONSUMED_STATES = 500;
 
 export const OAUTH_STATE_COOKIE_NAME = 'zoho_oauth_state_nonce';
+export const PENDING_REFRESH_COOKIE_NAME = 'zoho_pending_refresh_token';
 
 interface PasswordHashRecord {
   saltHex: string;
@@ -18,10 +19,16 @@ const globalAuthStore = globalThis as typeof globalThis & {
   __zlsConsumedStates?: Map<string, number>;
   __zlsEphemeralSigningKey?: string;
   __zlsClaimedPasswordHash?: PasswordHashRecord | null;
+  __zlsAdminAuthFailures?: Map<string, { count: number; resetAt: number }>;
 };
 
 const revokedTokens = (globalAuthStore.__zlsRevokedTokens ??= new Map());
 const consumedStates = (globalAuthStore.__zlsConsumedStates ??= new Map());
+const adminAuthFailures = (globalAuthStore.__zlsAdminAuthFailures ??= new Map());
+
+const ADMIN_MAX_FAILURES = 5;
+const ADMIN_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_ADMIN_FAILURE_KEYS = 1000;
 
 function isVercelEnvironment(): boolean {
   return Boolean(process.env['VERCEL']);
@@ -39,6 +46,10 @@ function timingSafeHexEqual(a: string, b: string): boolean {
 
 function getEnvAccessPassword(): string {
   return (process.env['APP_ACCESS_PASSWORD'] ?? '').trim();
+}
+
+function getEnvAdminPassword(): string {
+  return (process.env['ADMIN_ACCESS_PASSWORD'] ?? '').trim();
 }
 
 /**
@@ -69,6 +80,46 @@ function hmacSign(payload: string): string {
     .createHmac('sha256', getSigningKey())
     .update(payload, 'utf8')
     .digest('hex');
+}
+
+function getEncryptionKey(): Buffer {
+  return crypto
+    .createHmac('sha256', getSigningKey())
+    .update('zoho-live-sheet-cookie-enc-v1', 'utf8')
+    .digest();
+}
+
+export function sealTokenCookiePayload(data: Record<string, unknown>, ttlMs = 10 * 60 * 1000): string {
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const envelope = JSON.stringify({ ...data, exp: Date.now() + ttlMs });
+  const encrypted = Buffer.concat([cipher.update(envelope, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${authTag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function unsealTokenCookiePayload<T = Record<string, unknown>>(raw: string | undefined): T | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parts = raw.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const authTag = Buffer.from(tagB64, 'base64url');
+    const encrypted = Buffer.from(dataB64, 'base64url');
+    if (iv.length !== 12 || authTag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as { exp?: number } & T;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function pruneExpiryMap(map: Map<string, number>, maxEntries: number, now: number): void {
@@ -146,6 +197,20 @@ export async function verifyAccessPassword(candidate: string): Promise<boolean> 
 }
 
 /**
+ * Verifies administrator credentials for sensitive credential-management endpoints.
+ * Prioritizes ADMIN_ACCESS_PASSWORD when configured so normal app users cannot invoke
+ * admin endpoints even with a valid shared APP_ACCESS_PASSWORD session.
+ */
+export async function verifyAdminPassword(candidate: string): Promise<boolean> {
+  if (!candidate) return false;
+  const envAdminPass = getEnvAdminPassword();
+  if (envAdminPass.length > 0) {
+    return timingSafeHexEqual(sha256Hex(candidate), sha256Hex(envAdminPass));
+  }
+  return verifyAccessPassword(candidate);
+}
+
+/**
  * Issues a stateless HMAC-SHA256 signed Bearer token:
  * `<expiresAtMsHex>.<nonceHex>.<hmacHex>`
  * Works reliably across stateless Vercel serverless instances.
@@ -209,6 +274,88 @@ export function requireAppAuth(req: Request, res: Response, next: NextFunction):
     });
     return;
   }
+  next();
+}
+
+function pruneAdminFailures(now: number): void {
+  for (const [key, entry] of adminAuthFailures.entries()) {
+    if (entry.resetAt <= now) adminAuthFailures.delete(key);
+  }
+  while (adminAuthFailures.size >= MAX_ADMIN_FAILURE_KEYS) {
+    const oldest = adminAuthFailures.keys().next().value;
+    if (!oldest) break;
+    adminAuthFailures.delete(oldest);
+  }
+}
+
+/**
+ * Enforces server-side administrator authorization on sensitive credential-management routes.
+ * Requires both a valid application Bearer session AND explicit administrator password
+ * verification (via x-admin-password header, body.adminPassword, or body.password).
+ */
+export async function requireAdminAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+
+  const token = extractBearerToken(req);
+  if (!isValidSessionToken(token)) {
+    res.status(401).json({
+      error: 'Authorized application session required.',
+      code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+
+  const now = Date.now();
+  pruneAdminFailures(now);
+  const clientKey = req.ip || 'unknown';
+  const record = adminAuthFailures.get(clientKey);
+  if (record && record.resetAt > now && record.count >= ADMIN_MAX_FAILURES) {
+    const waitSec = Math.ceil((record.resetAt - now) / 1000);
+    res.status(429).json({
+      error: `Too many failed administrator verification attempts. Try again in ${waitSec}s.`,
+      code: 'ADMIN_RATE_LIMITED',
+    });
+    return;
+  }
+
+  const headerPass = req.headers['x-admin-password'];
+  const rawCandidate =
+    typeof headerPass === 'string' && headerPass.length > 0
+      ? headerPass
+      : typeof req.body?.adminPassword === 'string' && req.body.adminPassword.length > 0
+        ? req.body.adminPassword
+        : typeof req.body?.password === 'string'
+          ? req.body.password
+          : '';
+
+  if (!rawCandidate) {
+    res.status(403).json({
+      error: 'Administrator authorization is required to access credential management endpoints.',
+      code: 'ADMIN_AUTH_REQUIRED',
+    });
+    return;
+  }
+
+  const valid = await verifyAdminPassword(rawCandidate);
+  if (!valid) {
+    const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
+    adminAuthFailures.set(clientKey, {
+      count: nextCount,
+      resetAt: record && record.resetAt > now ? record.resetAt : now + ADMIN_FAILURE_WINDOW_MS,
+    });
+    res.status(403).json({
+      error: 'Incorrect administrator password.',
+      code: 'ADMIN_AUTH_INVALID',
+    });
+    return;
+  }
+
+  adminAuthFailures.delete(clientKey);
   next();
 }
 

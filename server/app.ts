@@ -2,6 +2,7 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import {
   OAUTH_STATE_COOKIE_NAME,
+  PENDING_REFRESH_COOKIE_NAME,
   claimInitialPassword,
   consumeOAuthState,
   createOAuthState,
@@ -11,8 +12,11 @@ import {
   isValidSessionToken,
   issueSessionToken,
   renderOAuthCallbackHtml,
+  requireAdminAuth,
   requireAppAuth,
   revokeSessionToken,
+  sealTokenCookiePayload,
+  unsealTokenCookiePayload,
   verifyAccessPassword,
 } from './auth.ts';
 import { handleCronSyncRequest } from './cronHandler.ts';
@@ -21,6 +25,7 @@ import {
   ZohoApiError,
   clearRuntimeOverrides,
   clearSanitizedApiLogs,
+  diagnoseZohoOAuth,
   exchangeOAuthCodeForRefreshToken,
   getBulkJobSnapshot,
   getLastCachedPayload,
@@ -42,10 +47,21 @@ const STATE_COOKIE_BASE = {
   path: '/auth/callback',
 };
 
-// Rate limiter for administrator re-authentication attempts on refresh token reveal
-const revealFailures = new Map<string, { count: number; resetAt: number }>();
-const REVEAL_MAX_FAILURES = 5;
-const REVEAL_WINDOW_MS = 5 * 60 * 1000;
+const PENDING_REFRESH_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/api/zoho',
+};
+
+interface SealedPendingRefreshPayload {
+  refreshToken: string;
+  clientId: string;
+  dataCenter: ZohoDataCenterCode;
+  validatedAt: string;
+  tokenLength: number;
+  segmentCount: number;
+}
 
 export function createApp(): express.Express {
   const app = express();
@@ -114,7 +130,7 @@ export function createApp(): express.Express {
 
   // --- Zoho OAuth 2.0 Popup Authorization Flow ---
 
-  app.get('/api/oauth/url', requireAppAuth, (_req, res) => {
+  app.get('/api/oauth/url', requireAdminAuth, (_req, res) => {
     const { config } = resolveZohoConfig();
     if (!config.clientId) {
       res.status(400).json({
@@ -166,10 +182,27 @@ export function createApp(): express.Express {
     }
 
     try {
-      await exchangeOAuthCodeForRefreshToken({
+      const issued = await exchangeOAuthCodeForRefreshToken({
         code,
         redirectUri: getRedirectUri('/auth/callback'),
         accountsServer,
+      });
+      // Seal the newly validated refresh_token in a short-lived HttpOnly cookie scoped to /api/zoho
+      // so Copy Refresh Token always returns this exact token across Vercel containers & restarts.
+      const sealed = sealTokenCookiePayload(
+        {
+          refreshToken: issued.refreshToken,
+          clientId: issued.clientId,
+          dataCenter: issued.dataCenter,
+          validatedAt: issued.validatedAt,
+          tokenLength: issued.tokenLength,
+          segmentCount: issued.segmentCount,
+        },
+        15 * 60 * 1000,
+      );
+      res.cookie(PENDING_REFRESH_COOKIE_NAME, sealed, {
+        ...PENDING_REFRESH_COOKIE_BASE,
+        maxAge: 15 * 60 * 1000,
       });
       res.type('html').send(renderOAuthCallbackHtml(true));
     } catch (err) {
@@ -180,14 +213,29 @@ export function createApp(): express.Express {
 
   // --- Protected Zoho Analytics REST API v2 Proxy Routes ---
 
-  app.get('/api/zoho/config', requireAppAuth, (_req, res) => {
+  app.get('/api/zoho/config', requireAppAuth, (req, res) => {
+    const sealed = unsealTokenCookiePayload<SealedPendingRefreshPayload>(
+      req.cookies?.[PENDING_REFRESH_COOKIE_NAME] as string | undefined,
+    );
+    const status = getPublicConfigStatus();
     res.json({
-      ...getPublicConfigStatus(),
+      ...status,
+      ...(sealed
+        ? {
+            hasRefreshToken: true,
+            refreshTokenSource: 'runtime' as const,
+            oauthCallbackReceivedRefreshToken: true,
+            oauthCallbackAt: sealed.validatedAt,
+            refreshTokenValidated: true,
+            refreshTokenOverrideActive: true,
+          }
+        : {}),
+      redirectUri: getRedirectUri('/auth/callback'),
       callbackPath: '/auth/callback',
     });
   });
 
-  app.post('/api/zoho/config', requireAppAuth, (req, res) => {
+  app.post('/api/zoho/config', requireAdminAuth, (req, res) => {
     try {
       const status = updateRuntimeConfig({
         clientId: typeof req.body?.clientId === 'string' ? req.body.clientId : undefined,
@@ -208,44 +256,46 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/zoho/config/reset', requireAppAuth, (_req, res) => {
+  app.post('/api/zoho/config/reset', requireAdminAuth, (_req, res) => {
+    res.clearCookie(PENDING_REFRESH_COOKIE_NAME, PENDING_REFRESH_COOKIE_BASE);
     const status = clearRuntimeOverrides();
     res.json({ ok: true, config: status });
   });
 
-  app.post('/api/zoho/refresh-token/reveal', requireAppAuth, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store, private');
-    res.setHeader('Pragma', 'no-cache');
+  app.post('/api/zoho/oauth/diagnose', requireAdminAuth, async (req, res) => {
+    const sealed = unsealTokenCookiePayload<SealedPendingRefreshPayload>(
+      req.cookies?.[PENDING_REFRESH_COOKIE_NAME] as string | undefined,
+    );
+    const diag = await diagnoseZohoOAuth(
+      sealed
+        ? {
+            refreshToken: sealed.refreshToken,
+            clientId: sealed.clientId,
+            dataCenter: sealed.dataCenter,
+          }
+        : null,
+    );
+    res.json(diag);
+  });
 
-    const clientKey = req.ip || 'unknown';
-    const now = Date.now();
-    const record = revealFailures.get(clientKey);
-    if (record && record.resetAt > now && record.count >= REVEAL_MAX_FAILURES) {
-      const waitSec = Math.ceil((record.resetAt - now) / 1000);
-      res.status(429).json({
-        error: `Too many failed verification attempts. Try again in ${waitSec}s.`,
+  app.post('/api/zoho/refresh-token/reveal', requireAdminAuth, (req, res) => {
+    const envRefresh = (process.env['ZOHO_REFRESH_TOKEN'] ?? '').trim();
+    const sealed = unsealTokenCookiePayload<SealedPendingRefreshPayload>(
+      req.cookies?.[PENDING_REFRESH_COOKIE_NAME] as string | undefined,
+    );
+    if (sealed && sealed.refreshToken) {
+      res.json({
+        ok: true,
+        refreshToken: sealed.refreshToken,
+        source: 'oauth-callback',
+        validated: true,
+        dataCenter: sealed.dataCenter,
+        tokenLength: sealed.tokenLength,
+        segmentCount: sealed.segmentCount,
+        matchesEnvSecret: Boolean(envRefresh && envRefresh === sealed.refreshToken),
       });
       return;
     }
-
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!password) {
-      res.status(400).json({ error: 'Enter your administrator access password to continue.' });
-      return;
-    }
-
-    const valid = await verifyAccessPassword(password);
-    if (!valid) {
-      const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
-      revealFailures.set(clientKey, {
-        count: nextCount,
-        resetAt: record && record.resetAt > now ? record.resetAt : now + REVEAL_WINDOW_MS,
-      });
-      res.status(403).json({ error: 'Incorrect administrator password.' });
-      return;
-    }
-
-    revealFailures.delete(clientKey);
 
     const tokenData = getRefreshTokenForAuthorizedReveal();
     if (!tokenData) {
@@ -260,10 +310,15 @@ export function createApp(): express.Express {
       ok: true,
       refreshToken: tokenData.refreshToken,
       source: tokenData.source,
+      validated: false,
+      dataCenter: resolveZohoConfig().config.dataCenter,
+      tokenLength: tokenData.refreshToken.length,
+      segmentCount: tokenData.refreshToken.split('.').length,
+      matchesEnvSecret: Boolean(envRefresh && envRefresh === tokenData.refreshToken),
     });
   });
 
-  app.post('/api/zoho/test', requireAppAuth, async (req, res) => {
+  app.post('/api/zoho/test', requireAdminAuth, async (req, res) => {
     try {
       const override = {
         clientId:

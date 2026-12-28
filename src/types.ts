@@ -130,8 +130,10 @@ export interface ZohoPublicConfigStatus {
   refreshTokenEnvError?: string | null;
   refreshTokenOverrideActive?: boolean;
   oauthTokenUrl?: string;
+  redirectUri?: string;
   oauthCallbackReceivedRefreshToken: boolean | null;
   oauthCallbackAt: string | null;
+  refreshTokenValidated?: boolean | null;
   clientIdHint: string;
   orgId: string;
   workspaceId: string;
@@ -142,6 +144,36 @@ export interface ZohoPublicConfigStatus {
   missingFields: string[];
   envBackedFields: string[];
   callbackPath?: string;
+}
+
+export interface ZohoOAuthDiagnostic {
+  checkedAt: string;
+  configured: boolean;
+  dataCenter: ZohoDataCenterCode;
+  accountsUrl: string;
+  oauthTokenUrl: string;
+  clientIdHint: string;
+  clientIdSource: 'env' | 'runtime' | 'none';
+  clientSecretConfigured: boolean;
+  clientSecretSource: 'env' | 'runtime' | 'none';
+  refreshTokenSource: 'oauth-callback' | 'env' | 'runtime' | 'none';
+  refreshTokenHint: string;
+  refreshTokenLength: number;
+  refreshTokenDotSegments: number;
+  looksLikeTokenFormat: boolean;
+  matchesEnvSecret: boolean;
+  differsFromCachedAccessToken: boolean | null;
+  tokenExchangeOk: boolean;
+  httpStatus: number | null;
+  zohoError: string | null;
+  expiresInSec: number | null;
+  errorMessage: string | null;
+  lastOAuthCallback: {
+    receivedRefreshToken: boolean;
+    validated: boolean;
+    at: string;
+    dataCenter: ZohoDataCenterCode;
+  } | null;
 }
 
 export type ConnectionStatus = 'connected' | 'syncing' | 'disconnected' | 'error';
@@ -179,7 +211,7 @@ export interface ConnectionTestResult {
   needsCredentials?: boolean;
 }
 
-export type AppView = 'sheet' | 'settings';
+export type AppView = 'sheet';
 export type BootstrapMode = 'env-configured' | 'claimed' | 'needs-setup';
 
 export type CellSaveState = 'idle' | 'saving' | 'saved' | 'error';

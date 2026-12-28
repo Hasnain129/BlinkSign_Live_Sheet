@@ -25,6 +25,7 @@ import {
   type SheetDataPayload,
   type SyncMethod,
   type ZohoDataCenterCode,
+  type ZohoOAuthDiagnostic,
   type ZohoPublicConfigStatus,
   type ZohoRuntimeConfig,
 } from './types.ts';
@@ -79,6 +80,7 @@ interface InternalSchedulerState {
 
 interface LastOAuthCallbackInfo {
   receivedRefreshToken: boolean;
+  validated?: boolean;
   at: string;
   dataCenter: ZohoDataCenterCode;
 }
@@ -352,6 +354,7 @@ export function getPublicConfigStatus(): ZohoPublicConfigStatus {
     oauthTokenUrl: `${dc.accountsUrl}/oauth/v2/token`,
     oauthCallbackReceivedRefreshToken: lastOAuth ? lastOAuth.receivedRefreshToken : null,
     oauthCallbackAt: lastOAuth ? lastOAuth.at : null,
+    refreshTokenValidated: lastOAuth?.validated ?? null,
     clientIdHint: config.clientId ? maskHint(config.clientId) : '',
     orgId: config.orgId,
     workspaceId: config.workspaceId,
@@ -789,10 +792,14 @@ async function executeTokenRefreshRequest(
   const expiresInSec = typeof json['expires_in'] === 'number' ? json['expires_in'] : 3600;
 
   if (!resp.ok || errorStr || !accessToken) {
-    const looksLikeNonRefreshFormat = !cfg.refreshToken.startsWith('1000.');
-    const formatHint = looksLikeNonRefreshFormat
-      ? ' The configured value does not look like a Zoho OAuth refresh token (expected permanent 1000.xxxx.xxxx token).'
-      : '';
+    const segCount = cfg.refreshToken.split('.').length;
+    const looksLikeClientId = cfg.refreshToken.startsWith('1000.') && segCount === 2;
+    const looksLikeNonRefreshFormat = !cfg.refreshToken.startsWith('1000.') || segCount < 3;
+    const formatHint = looksLikeClientId
+      ? ' The configured value has 2 dot-separated segments, which looks like a Zoho Client ID rather than a refresh token (expected 3 segments: 1000.xxxx.xxxx).'
+      : looksLikeNonRefreshFormat
+        ? ' The configured value does not look like a Zoho OAuth refresh token (expected 3 dot-separated segments: 1000.xxxx.xxxx).'
+        : '';
 
     const friendlyError =
       errorStr === 'invalid_client'
@@ -2133,11 +2140,134 @@ export async function testBulkExportConnection(
   );
 }
 
+export async function diagnoseZohoOAuth(pendingCookie?: {
+  refreshToken: string;
+  clientId?: string;
+  dataCenter?: ZohoDataCenterCode;
+} | null): Promise<ZohoOAuthDiagnostic> {
+  const checkedAt = new Date().toISOString();
+  const clientIdInfo = getEnvOrRuntime('ZOHO_CLIENT_ID', 'clientId', false, true);
+  const clientSecretInfo = getEnvOrRuntime('ZOHO_CLIENT_SECRET', 'clientSecret', false, true);
+  const resolved = resolveZohoConfig();
+
+  const usePending = Boolean(pendingCookie?.refreshToken);
+  const activeRefreshToken = usePending
+    ? sanitizeCredentialInput(pendingCookie!.refreshToken)
+    : sanitizeCredentialInput(resolved.config.refreshToken || '');
+  const activeClientId = usePending && pendingCookie?.clientId
+    ? sanitizeCredentialInput(pendingCookie.clientId)
+    : clientIdInfo.value;
+  const activeClientSecret = clientSecretInfo.value;
+  const dataCenter: ZohoDataCenterCode =
+    usePending && pendingCookie?.dataCenter && isValidDataCenter(pendingCookie.dataCenter)
+      ? pendingCookie.dataCenter
+      : resolved.config.dataCenter;
+
+  const dc = ZOHO_DATA_CENTERS[dataCenter];
+  const oauthTokenUrl = `${dc.accountsUrl}/oauth/v2/token`;
+  const envRefresh = sanitizeCredentialInput(process.env['ZOHO_REFRESH_TOKEN']);
+  const cachedAccess = globalZohoStore.__zlsCachedToken?.token ?? null;
+  const segments = activeRefreshToken ? activeRefreshToken.split('.').length : 0;
+  const lastOAuth = globalZohoStore.__zlsLastOAuthCallback ?? null;
+
+  const base: ZohoOAuthDiagnostic = {
+    checkedAt,
+    configured: Boolean(activeClientId && activeClientSecret && activeRefreshToken),
+    dataCenter,
+    accountsUrl: dc.accountsUrl,
+    oauthTokenUrl,
+    clientIdHint: activeClientId ? maskHint(activeClientId) : '',
+    clientIdSource: clientIdInfo.source,
+    clientSecretConfigured: Boolean(activeClientSecret),
+    clientSecretSource: clientSecretInfo.source,
+    refreshTokenSource: usePending ? 'oauth-callback' : resolved.refreshTokenSource,
+    refreshTokenHint: activeRefreshToken ? maskHint(activeRefreshToken) : '',
+    refreshTokenLength: activeRefreshToken.length,
+    refreshTokenDotSegments: segments,
+    looksLikeTokenFormat: activeRefreshToken.startsWith('1000.') && segments === 3,
+    matchesEnvSecret: Boolean(envRefresh && activeRefreshToken && envRefresh === activeRefreshToken),
+    differsFromCachedAccessToken:
+      cachedAccess && activeRefreshToken ? activeRefreshToken !== cachedAccess : null,
+    tokenExchangeOk: false,
+    httpStatus: null,
+    zohoError: null,
+    expiresInSec: null,
+    errorMessage: null,
+    lastOAuthCallback: lastOAuth
+      ? {
+          receivedRefreshToken: lastOAuth.receivedRefreshToken,
+          validated: Boolean(lastOAuth.validated),
+          at: lastOAuth.at,
+          dataCenter: lastOAuth.dataCenter,
+        }
+      : null,
+  };
+
+  if (!activeClientId || !activeClientSecret || !activeRefreshToken) {
+    base.errorMessage = 'Missing Zoho Client ID, Client Secret, or Refresh Token.';
+    return base;
+  }
+
+  try {
+    const resp = await fetch(oauthTokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: activeClientId,
+        client_secret: activeClientSecret,
+        refresh_token: activeRefreshToken,
+      }),
+    });
+    base.httpStatus = resp.status;
+    const rawText = await resp.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      base.errorMessage = `Unexpected non-JSON response (HTTP ${resp.status}) from ${dc.accountsUrl}.`;
+      return base;
+    }
+    const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
+    const errCode = typeof json['error'] === 'string' ? json['error'] : '';
+    if (!resp.ok || errCode || !accessToken) {
+      base.zohoError = errCode || null;
+      base.errorMessage =
+        errCode === 'invalid_client'
+          ? `Zoho rejected the Client ID / Client Secret for data center .${dataCenter}.`
+          : errCode === 'invalid_code' || errCode === 'invalid_grant'
+            ? `Zoho rejected this refresh token (${errCode}) on ${dc.accountsUrl}. Common causes: wrong data center, token generated by a different Client ID/Secret, token is an access token or grant code, or token was revoked/evicted (Zoho max 20 active refresh tokens per client).`
+            : errCode
+              ? `Zoho OAuth returned error: ${errCode}.`
+              : `Refresh token validation failed (HTTP ${resp.status}).`;
+      return base;
+    }
+
+    base.tokenExchangeOk = true;
+    base.expiresInSec = typeof json['expires_in'] === 'number' ? json['expires_in'] : 3600;
+    if (base.matchesEnvSecret) {
+      globalZohoStore.__zlsEnvRefreshTokenInvalid = false;
+      globalZohoStore.__zlsEnvRefreshTokenError = null;
+    }
+    return base;
+  } catch {
+    base.errorMessage = `Network error while contacting ${oauthTokenUrl}.`;
+    return base;
+  }
+}
+
 export async function exchangeOAuthCodeForRefreshToken(params: {
   code: string;
   redirectUri: string;
   accountsServer?: string;
-}): Promise<{ refreshToken: string; dataCenter: ZohoDataCenterCode }> {
+}): Promise<{
+  refreshToken: string;
+  dataCenter: ZohoDataCenterCode;
+  clientId: string;
+  validatedAt: string;
+  tokenLength: number;
+  segmentCount: number;
+}> {
   const { config } = resolveZohoConfig();
   const clientId = (config.clientId || '').trim();
   const clientSecret = (config.clientSecret || '').trim();
@@ -2191,13 +2321,14 @@ export async function exchangeOAuthCodeForRefreshToken(params: {
 
   const refreshToken =
     typeof data['refresh_token'] === 'string' ? data['refresh_token'].trim() : '';
-  const accessToken = typeof data['access_token'] === 'string' ? data['access_token'] : '';
+  const accessToken = typeof data['access_token'] === 'string' ? data['access_token'].trim() : '';
   const expiresIn = typeof data['expires_in'] === 'number' ? data['expires_in'] : 3600;
 
   if (!refreshToken) {
     // Record that Zoho did not return a refresh_token without overwriting any existing valid token
     globalZohoStore.__zlsLastOAuthCallback = {
       receivedRefreshToken: false,
+      validated: false,
       at: new Date().toISOString(),
       dataCenter,
     };
@@ -2237,11 +2368,71 @@ export async function exchangeOAuthCodeForRefreshToken(params: {
     );
   }
 
+  if (accessToken && refreshToken === accessToken) {
+    throw new ZohoApiError(
+      'Zoho returned identical access_token and refresh_token values; refusing to store an access token as a refresh token.',
+      { status: 500 },
+    );
+  }
+
+  // Immediately validate the newly issued refresh_token by exchanging it for an access token
+  // using the exact same client_id, client_secret, and Zoho accounts endpoint.
+  const verifyResp = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+    }),
+  });
+  const verifyRaw = await verifyResp.text();
+  let verifyJson: Record<string, unknown> = {};
+  try {
+    verifyJson = JSON.parse(verifyRaw) as Record<string, unknown>;
+  } catch {
+    throw new ZohoApiError(
+      `Newly issued refresh_token could not be validated (non-JSON HTTP ${verifyResp.status} from ${dc.accountsUrl}).`,
+      { status: 500 },
+    );
+  }
+  const verifiedAccessToken =
+    typeof verifyJson['access_token'] === 'string' ? verifyJson['access_token'].trim() : '';
+  const verifyError = typeof verifyJson['error'] === 'string' ? verifyJson['error'] : '';
+  const verifiedExpiresIn =
+    typeof verifyJson['expires_in'] === 'number' ? verifyJson['expires_in'] : expiresIn;
+
+  if (!verifyResp.ok || verifyError || !verifiedAccessToken) {
+    globalZohoStore.__zlsLastOAuthCallback = {
+      receivedRefreshToken: true,
+      validated: false,
+      at: new Date().toISOString(),
+      dataCenter,
+    };
+    addApiLog({
+      level: 'error',
+      step: 'oauth',
+      method: 'POST',
+      endpoint: tokenUrl,
+      httpStatus: verifyResp.status,
+      message: `Newly issued refresh_token failed immediate validation on ${dc.accountsUrl} (error: ${verifyError || 'missing_access_token'}, segments: ${refreshToken.split('.').length}, len: ${refreshToken.length}).`,
+    });
+    throw new ZohoApiError(
+      `Zoho issued a refresh_token, but immediate validation against ${dc.accountsUrl}/oauth/v2/token failed (${verifyError || `HTTP ${verifyResp.status}`}). Verify Client ID, Client Secret, and Data Center (.${dataCenter}).`,
+      { status: 400, zohoCode: verifyError || undefined },
+    );
+  }
+
+  const validatedAt = new Date().toISOString();
+  const segmentCount = refreshToken.split('.').length;
+
   // Never overwrite a valid refresh token with an empty value.
-  // Activate the freshly issued refresh token immediately so it is not shadowed by an invalid env secret.
+  // Activate the freshly issued & validated refresh token immediately.
   globalZohoStore.__zlsLastOAuthCallback = {
     receivedRefreshToken: true,
-    at: new Date().toISOString(),
+    validated: true,
+    at: validatedAt,
     dataCenter,
   };
   globalZohoStore.__zlsRuntimeConfig = {
@@ -2255,23 +2446,21 @@ export async function exchangeOAuthCodeForRefreshToken(params: {
   globalZohoStore.__zlsRefreshPromise = null;
   globalZohoStore.__zlsRefreshPromiseFingerprint = null;
 
-  if (accessToken) {
-    const resolved = resolveZohoConfig();
-    if (resolved.config.clientId && resolved.config.orgId) {
-      globalZohoStore.__zlsCachedToken = {
-        token: accessToken,
-        expiresAt: Date.now() + expiresIn * 1000,
-        configFingerprint: buildConfigFingerprint({
-          clientId: resolved.config.clientId,
-          clientSecret: resolved.config.clientSecret || '',
-          refreshToken,
-          orgId: resolved.config.orgId,
-          workspaceId: resolved.config.workspaceId,
-          viewId: resolved.config.viewId,
-          dataCenter,
-        }),
-      };
-    }
+  const resolved = resolveZohoConfig();
+  if (resolved.config.clientId && resolved.config.orgId) {
+    globalZohoStore.__zlsCachedToken = {
+      token: verifiedAccessToken,
+      expiresAt: Date.now() + verifiedExpiresIn * 1000,
+      configFingerprint: buildConfigFingerprint({
+        clientId: resolved.config.clientId,
+        clientSecret: resolved.config.clientSecret || '',
+        refreshToken,
+        orgId: resolved.config.orgId,
+        workspaceId: resolved.config.workspaceId,
+        viewId: resolved.config.viewId,
+        dataCenter,
+      }),
+    };
   }
 
   addApiLog({
@@ -2279,10 +2468,16 @@ export async function exchangeOAuthCodeForRefreshToken(params: {
     step: 'oauth',
     method: 'POST',
     endpoint: tokenUrl,
-    httpStatus: resp.status,
-    message:
-      'Zoho OAuth authorization code exchange received a fresh refresh_token and activated it. Copy it from Connection Settings into ZOHO_REFRESH_TOKEN in Settings → Secrets for persistence across restarts.',
+    httpStatus: verifyResp.status,
+    message: `Fresh refresh_token extracted (distinct from access_token, segments: ${segmentCount}, len: ${refreshToken.length}) and validated against ${dc.accountsUrl}/oauth/v2/token. Copy it from Connection Settings into ZOHO_REFRESH_TOKEN in both AI Studio Secrets and Vercel Environment Variables.`,
   });
 
-  return { refreshToken, dataCenter };
+  return {
+    refreshToken,
+    dataCenter,
+    clientId,
+    validatedAt,
+    tokenLength: refreshToken.length,
+    segmentCount,
+  };
 }

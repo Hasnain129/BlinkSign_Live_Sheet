@@ -18,9 +18,11 @@ import type {
   ConnectionTestResult,
   DataCenterOption,
   ZohoDataCenterCode,
+  ZohoOAuthDiagnostic,
   ZohoPublicConfigStatus,
 } from '../types';
 import {
+  diagnoseZohoOAuth,
   fetchOAuthAuthorizeUrl,
   fetchZohoConfig,
   resetZohoRuntimeConfig,
@@ -73,8 +75,18 @@ export function ConnectionSettings({
   const [reauthBusy, setReauthBusy] = useState(false);
   const [reauthError, setReauthError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [revealedMeta, setRevealedMeta] = useState<{
+    source: 'oauth-callback' | 'env' | 'runtime';
+    validated?: boolean;
+    dataCenter?: ZohoDataCenterCode;
+    tokenLength?: number;
+    segmentCount?: number;
+    matchesEnvSecret?: boolean;
+  } | null>(null);
   const [showPlaintextToken, setShowPlaintextToken] = useState(false);
   const [copiedRefreshToken, setCopiedRefreshToken] = useState(false);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<ZohoOAuthDiagnostic | null>(null);
 
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
@@ -86,6 +98,7 @@ export function ConnectionSettings({
       wipeTimerRef.current = null;
     }
     setRevealedToken(null);
+    setRevealedMeta(null);
     setShowPlaintextToken(false);
     setCopiedRefreshToken(false);
   };
@@ -131,10 +144,11 @@ export function ConnectionSettings({
         popupRef.current = null;
         setOauthConnecting(false);
         clearRevealedToken();
+        setDiagnostic(null);
         void refreshLiveConfig();
         setFormMessage({
           type: 'success',
-          text: 'Zoho OAuth authorized successfully. Use "Copy Refresh Token" below to save it permanently as ZOHO_REFRESH_TOKEN in AI Studio Settings → Secrets.',
+          text: 'Zoho OAuth authorized and validated against Zoho token server. Click "Copy Refresh Token" below to copy the newly issued refresh_token and save it as ZOHO_REFRESH_TOKEN in both AI Studio Secrets and Vercel Environment Variables.',
         });
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
@@ -154,7 +168,10 @@ export function ConnectionSettings({
     };
   }, []);
 
-  const redirectUri = `${window.location.origin}/auth/callback`;
+  const browserRedirectUri = `${window.location.origin}/auth/callback`;
+  const serverRedirectUri = (liveConfig ?? configStatus)?.redirectUri;
+  const redirectUri = serverRedirectUri || browserRedirectUri;
+  const hasOriginMismatch = Boolean(serverRedirectUri && serverRedirectUri !== browserRedirectUri);
   const selectedDc = dataCenters.find((d) => d.code === dataCenter) ?? dataCenters[0];
 
   const buildPayload = () => ({
@@ -310,6 +327,14 @@ export function ConnectionSettings({
       setReauthPassword('');
       setShowReauthPrompt(false);
       setRevealedToken(result.refreshToken);
+      setRevealedMeta({
+        source: result.source,
+        validated: result.validated,
+        dataCenter: result.dataCenter,
+        tokenLength: result.tokenLength,
+        segmentCount: result.segmentCount,
+        matchesEnvSecret: result.matchesEnvSecret,
+      });
       setShowPlaintextToken(false);
 
       const copied = await copyTextToClipboard(result.refreshToken);
@@ -331,6 +356,22 @@ export function ConnectionSettings({
     if (!revealedToken) return;
     const copied = await copyTextToClipboard(revealedToken);
     setCopiedRefreshToken(copied);
+  };
+
+  const handleRunDiagnostic = async () => {
+    setDiagnosing(true);
+    setDiagnostic(null);
+    try {
+      const res = await diagnoseZohoOAuth();
+      setDiagnostic(res);
+    } catch (err) {
+      setFormMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to run OAuth diagnostic.',
+      });
+    } finally {
+      setDiagnosing(false);
+    }
   };
 
   const activeConfig = liveConfig ?? configStatus;
@@ -623,11 +664,31 @@ export function ConnectionSettings({
                       </div>
 
                       {revealedToken && (
-                        <p className="text-[11px] text-[#137333]">
-                          {copiedRefreshToken
-                            ? 'Copied to clipboard. Paste it into AI Studio Settings → Secrets as ZOHO_REFRESH_TOKEN (auto-clears in 30s).'
-                            : 'Clipboard write was blocked by the browser. Click "Show" to copy it manually (auto-clears in 30s).'}
-                        </p>
+                        <div className="space-y-1 text-[11px]">
+                          <p className="text-[#137333]">
+                            {copiedRefreshToken
+                              ? 'Copied raw token to clipboard. Paste into ZOHO_REFRESH_TOKEN in both AI Studio Secrets and Vercel Environment Variables (auto-clears in 30s).'
+                              : 'Clipboard write was blocked by the browser. Click "Show" to copy it manually (auto-clears in 30s).'}
+                          </p>
+                          {revealedMeta && (
+                            <p className="font-mono text-[10.5px] text-slate-600">
+                              Source:{' '}
+                              <strong>
+                                {revealedMeta.source === 'oauth-callback'
+                                  ? 'Newly issued & validated OAuth callback'
+                                  : revealedMeta.source === 'runtime'
+                                    ? 'Server memory'
+                                    : 'Environment secret (ZOHO_REFRESH_TOKEN)'}
+                              </strong>
+                              {revealedMeta.dataCenter ? ` · DC: .${revealedMeta.dataCenter}` : ''}
+                              {revealedMeta.tokenLength ? ` · len=${revealedMeta.tokenLength}` : ''}
+                              {revealedMeta.segmentCount ? ` · segments=${revealedMeta.segmentCount}` : ''}
+                              {revealedMeta.source === 'env' && activeConfig?.refreshTokenEnvInvalid
+                                ? ' · WARNING: This is the old rejected env token!'
+                                : ''}
+                            </p>
+                          )}
+                        </div>
                       )}
 
                       {showReauthPrompt && !revealedToken && (
@@ -684,26 +745,67 @@ export function ConnectionSettings({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#e2e5e9]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#e2e5e9]">
                     <span className="text-[11px] text-slate-500">
                       {activeConfig?.hasRefreshToken
                         ? 'Need a new token? Issue one with offline access & consent:'
                         : 'One-time admin setup: authorize via Zoho OAuth 2.0 popup:'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleStartOAuth()}
-                      disabled={oauthConnecting}
-                      className="text-xs font-medium text-[#1a73e8] hover:underline whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      {oauthConnecting
-                        ? 'Waiting for Zoho...'
-                        : activeConfig?.hasRefreshToken ||
-                            activeConfig?.oauthCallbackReceivedRefreshToken === false
-                          ? 'Re-authorize Zoho'
-                          : 'Authorize with Zoho'}
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void handleRunDiagnostic()}
+                        disabled={diagnosing}
+                        className="text-xs font-medium text-slate-700 hover:underline whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        {diagnosing ? 'Checking...' : 'Verify Token'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleStartOAuth()}
+                        disabled={oauthConnecting}
+                        className="text-xs font-medium text-[#1a73e8] hover:underline whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        {oauthConnecting
+                          ? 'Waiting for Zoho...'
+                          : activeConfig?.hasRefreshToken ||
+                              activeConfig?.oauthCallbackReceivedRefreshToken === false
+                            ? 'Re-authorize Zoho'
+                            : 'Authorize with Zoho'}
+                      </button>
+                    </div>
                   </div>
+
+                  {diagnostic && (
+                    <div
+                      role="status"
+                      className={`rounded border px-2.5 py-2 text-[11px] space-y-1 font-mono ${
+                        diagnostic.tokenExchangeOk
+                          ? 'bg-[#e6f4ea] border-[#a8dab5] text-[#137333]'
+                          : 'bg-[#fce8e6] border-[#f6aea9] text-[#c5221f]'
+                      }`}
+                    >
+                      <div className="font-sans font-semibold">
+                        {diagnostic.tokenExchangeOk
+                          ? `Verified: Zoho issued a live access token (expires in ${Math.round((diagnostic.expiresInSec ?? 3600) / 60)} min).`
+                          : `Validation failed${diagnostic.zohoError ? ` (${diagnostic.zohoError})` : ''}: ${diagnostic.errorMessage ?? 'Rejected by Zoho.'}`}
+                      </div>
+                      <div className="text-[10.5px] opacity-90">
+                        DC: .{diagnostic.dataCenter} · Endpoint: {diagnostic.oauthTokenUrl}
+                      </div>
+                      <div className="text-[10.5px] opacity-90">
+                        Client ID: {diagnostic.clientIdHint || 'missing'} ({diagnostic.clientIdSource}) ·
+                        Secret: {diagnostic.clientSecretConfigured ? diagnostic.clientSecretSource : 'missing'}
+                      </div>
+                      <div className="text-[10.5px] opacity-90">
+                        Refresh Token: {diagnostic.refreshTokenSource} · len={diagnostic.refreshTokenLength} ·
+                        segments={diagnostic.refreshTokenDotSegments} · matchesEnv={String(diagnostic.matchesEnvSecret)}
+                        {diagnostic.differsFromCachedAccessToken !== null
+                          ? ` · distinctFromAccess=${String(diagnostic.differsFromCachedAccessToken)}`
+                          : ''}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -902,6 +1004,14 @@ export function ConnectionSettings({
                   </div>
                   {copiedUri && (
                     <span className="text-[11px] text-[#188038] mt-1 block">Copied to clipboard</span>
+                  )}
+                  {hasOriginMismatch && (
+                    <span className="text-[11px] text-[#b06000] mt-1 block">
+                      Note: Server <code className="font-mono">APP_URL</code> uses{' '}
+                      <code className="font-mono">{serverRedirectUri}</code>, which differs from
+                      this browser origin (<code className="font-mono">{browserRedirectUri}</code>).
+                      Match both to avoid failed OAuth callbacks.
+                    </span>
                   )}
                 </li>
                 <li>
