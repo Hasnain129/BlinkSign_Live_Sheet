@@ -1,0 +1,404 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Hardened Primitives
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidColumnId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 60 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRecordKey(id) {
+      return id is string && id.size() >= 8 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNumericId(val) {
+      return val is string && val.size() >= 1 && val.size() <= 64 && val.matches('^[0-9]+$');
+    }
+
+    function isValidInviteKey(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 254 && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function normalizedEmailKey(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'hasnain@blinkswag.com';
+    }
+
+    function isWorkspaceAdmin(workspaceId) {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser()
+        && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function hasValidInvite(workspaceId) {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/invites/$(normalizedEmailKey(request.auth.token.email)));
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() && (
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+          || hasValidInvite(workspaceId)
+        )
+      );
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap)
+    // ---------------------------------------------------------
+    function isValidWorkspace(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId', 'zohoWorkspaceId', 'zohoViewId',
+          'ownerUid', 'defaultColumnSeeded', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId', 'zohoWorkspaceId', 'zohoViewId',
+          'ownerUid', 'defaultColumnSeeded', 'createdAt', 'updatedAt'
+        ])
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && isValidNumericId(data.zohoWorkspaceId)
+        && isValidNumericId(data.zohoViewId)
+        && isValidId(data.ownerUid)
+        && data.defaultColumnSeeded is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, workspaceId, memberUid) {
+      return data.keys().hasAll(['uid', 'workspaceId', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'workspaceId', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.uid == memberUid
+        && isValidId(data.uid)
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && isValidEmail(data.email)
+        && (data.role == 'admin' || data.role == 'editor')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(data, workspaceId, inviteId) {
+      return data.keys().hasAll([
+          'inviteId', 'workspaceId', 'email', 'role',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'inviteId', 'workspaceId', 'email', 'role',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.inviteId == inviteId
+        && isValidInviteKey(data.inviteId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && isValidEmail(data.email)
+        && data.inviteId == normalizedEmailKey(data.email)
+        && (data.role == 'admin' || data.role == 'editor')
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomColumn(data, workspaceId, columnId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'name', 'order',
+          'isDefault', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'name', 'order',
+          'isDefault', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == columnId
+        && isValidColumnId(data.id)
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.order is number
+        && data.order >= 0
+        && data.order <= 10000
+        && data.isDefault is bool
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomCellValue(data, workspaceId, cellId) {
+      return data.keys().hasAll([
+          'cellId', 'workspaceId', 'columnId', 'recordKey',
+          'recordIdLabel', 'value', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'cellId', 'workspaceId', 'columnId', 'recordKey',
+          'recordIdLabel', 'value', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.cellId == cellId
+        && isValidId(data.cellId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && isValidColumnId(data.columnId)
+        && isValidRecordKey(data.recordKey)
+        && data.cellId == data.columnId + '__' + data.recordKey
+        && data.recordIdLabel is string
+        && data.recordIdLabel.size() <= 128
+        && data.value is string
+        && data.value.size() <= 4000
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // /workspaces/{workspaceId}
+    // ---------------------------------------------------------
+    match /workspaces/{workspaceId} {
+      allow get: if isVerifiedUser()
+        && isValidId(workspaceId)
+        && isWorkspaceMember(workspaceId);
+
+      // No public listing of workspaces
+      allow list: if false;
+
+      allow create: if isBootstrappedAdmin()
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isWorkspaceAdmin(workspaceId)
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().zohoWorkspaceId == existing().zohoWorkspaceId
+        && incoming().zohoViewId == existing().zohoViewId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['defaultColumnSeeded', 'updatedAt']);
+
+      allow delete: if false;
+
+      // -------------------------------------------------------
+      // /workspaces/{workspaceId}/members/{memberUid} (PII: email)
+      // -------------------------------------------------------
+      match /members/{memberUid} {
+        allow get: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(memberUid)
+          && (memberUid == request.auth.uid || isWorkspaceAdmin(workspaceId));
+
+        allow list: if isVerifiedUser()
+          && resource.data.workspaceId == workspaceId
+          && isWorkspaceAdmin(workspaceId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(memberUid)
+          && isValidMember(incoming(), workspaceId, memberUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isWorkspaceAdmin(workspaceId)
+            || (
+              memberUid == request.auth.uid
+              && request.auth.token.email is string
+              && incoming().email.lower() == request.auth.token.email.lower()
+              && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/invites/$(normalizedEmailKey(request.auth.token.email)))
+              && incoming().role == get(/databases/$(database)/documents/workspaces/$(workspaceId)/invites/$(normalizedEmailKey(request.auth.token.email))).data.role
+            )
+          );
+
+        allow update: if isWorkspaceAdmin(workspaceId)
+          && isValidId(workspaceId)
+          && isValidId(memberUid)
+          && isValidMember(incoming(), workspaceId, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']);
+
+        allow delete: if isWorkspaceAdmin(workspaceId)
+          && isValidId(workspaceId)
+          && isValidId(memberUid);
+      }
+
+      // -------------------------------------------------------
+      // /workspaces/{workspaceId}/invites/{inviteId} (PII: email)
+      // -------------------------------------------------------
+      match /invites/{inviteId} {
+        allow get: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidInviteKey(inviteId)
+          && isWorkspaceAdmin(workspaceId);
+
+        allow list: if isVerifiedUser()
+          && resource.data.workspaceId == workspaceId
+          && isWorkspaceAdmin(workspaceId);
+
+        allow create: if isWorkspaceAdmin(workspaceId)
+          && isValidId(workspaceId)
+          && isValidInviteKey(inviteId)
+          && isValidInvite(incoming(), workspaceId, inviteId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isWorkspaceAdmin(workspaceId)
+          && isValidId(workspaceId)
+          && isValidInviteKey(inviteId)
+          && isValidInvite(incoming(), workspaceId, inviteId)
+          && incoming().inviteId == existing().inviteId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().email == existing().email
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']);
+
+        allow delete: if isWorkspaceAdmin(workspaceId)
+          && isValidId(workspaceId)
+          && isValidInviteKey(inviteId);
+      }
+
+      // -------------------------------------------------------
+      // /workspaces/{workspaceId}/columns/{columnId}
+      // -------------------------------------------------------
+      match /columns/{columnId} {
+        allow get: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidColumnId(columnId)
+          && isWorkspaceMember(workspaceId);
+
+        allow list: if isVerifiedUser()
+          && resource.data.workspaceId == workspaceId
+          && isWorkspaceMember(workspaceId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidColumnId(columnId)
+          && isValidCustomColumn(incoming(), workspaceId, columnId)
+          && (!incoming().isDefault || columnId == 'default_comments')
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceMember(workspaceId)
+          && existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidColumnId(columnId)
+          && isValidCustomColumn(incoming(), workspaceId, columnId)
+          && isWorkspaceMember(workspaceId)
+          && incoming().id == existing().id
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().isDefault == existing().isDefault
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Rename column
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            // Action: Reorder column
+            || incoming().diff(existing()).affectedKeys().hasOnly(['order', 'updatedAt'])
+            // Action: Rename and reorder together
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'order', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidColumnId(columnId)
+          && existing().workspaceId == workspaceId
+          && isWorkspaceMember(workspaceId);
+      }
+
+      // -------------------------------------------------------
+      // /workspaces/{workspaceId}/cells/{cellId}
+      // -------------------------------------------------------
+      match /cells/{cellId} {
+        allow get: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(cellId)
+          && isWorkspaceMember(workspaceId);
+
+        allow list: if isVerifiedUser()
+          && resource.data.workspaceId == workspaceId
+          && isWorkspaceMember(workspaceId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(cellId)
+          && isValidCustomCellValue(incoming(), workspaceId, cellId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceMember(workspaceId)
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/columns/$(incoming().columnId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(cellId)
+          && isValidCustomCellValue(incoming(), workspaceId, cellId)
+          && isWorkspaceMember(workspaceId)
+          && incoming().cellId == existing().cellId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().columnId == existing().columnId
+          && incoming().recordKey == existing().recordKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'value', 'recordIdLabel', 'updatedByUid', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(cellId)
+          && existing().workspaceId == workspaceId
+          && isWorkspaceMember(workspaceId);
+      }
+    }
+  }
+}

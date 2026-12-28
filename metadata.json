@@ -1,0 +1,6 @@
+{
+  "name": "Zoho Live Sheet",
+  "description": "Real-time read-only spreadsheet viewer powered by the official Zoho Analytics REST API v2 with OAuth 2.0 authentication, automatic token refresh, filtering, sorting, and CSV/Excel export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,331 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared Zoho Live Sheet annotation workspace metadata keyed by Zoho workspace and view identifiers.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "description": "Deterministic workspace identifier derived from Zoho Workspace ID and View ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "zohoWorkspaceId": {
+          "type": "string",
+          "description": "Zoho Analytics workspace numeric ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9]+$"
+        },
+        "zohoViewId": {
+          "type": "string",
+          "description": "Zoho Analytics view numeric ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace creator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultColumnSeeded": {
+          "type": "boolean",
+          "description": "Flag guaranteeing the default Comments column is seeded at most once."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace was last updated."
+        }
+      },
+      "required": [
+        "workspaceId",
+        "zohoWorkspaceId",
+        "zohoViewId",
+        "ownerUid",
+        "defaultColumnSeeded",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Authorized user membership record with isolated email PII readable only by the member or workspace admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address (PII, restricted to owner or admin).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "editor"],
+          "description": "Access role within the annotation workspace."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the member joined."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the member record was updated."
+        }
+      },
+      "required": [
+        "uid",
+        "workspaceId",
+        "email",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceInvite": {
+      "title": "WorkspaceInvite",
+      "description": "Admin-managed email allowlist entry granting workspace access to verified Google accounts.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "description": "Normalized email key matching lowercase alphanumeric and underscore characters.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Invited user email address (PII, admin-only).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "editor"],
+          "description": "Role granted to the invited user."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the admin who created the invite.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the invite was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the invite was updated."
+        }
+      },
+      "required": [
+        "inviteId",
+        "workspaceId",
+        "email",
+        "role",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomColumn": {
+      "title": "CustomColumn",
+      "description": "Definition of a manually editable custom column displayed after the read-only Zoho Analytics columns.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique column identifier.",
+          "minLength": 1,
+          "maxLength": 60,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display heading for the custom column.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "order": {
+          "type": "number",
+          "description": "Display order relative to other custom columns (0..10000)."
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether this column is the default seeded Comments column."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who created the column.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the column was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the column was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "name",
+        "order",
+        "isDefault",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomCellValue": {
+      "title": "CustomCellValue",
+      "description": "Manually entered cell value keyed deterministically by custom column ID and stable Zoho record identifier.",
+      "type": "object",
+      "properties": {
+        "cellId": {
+          "type": "string",
+          "description": "Deterministic document key in format {columnId}__{recordKey}.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "columnId": {
+          "type": "string",
+          "description": "Referenced custom column identifier.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordKey": {
+          "type": "string",
+          "description": "Collision-free SHA-256 hex digest derived from the unique Zoho attendance record ID or canonical record signature.",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordIdLabel": {
+          "type": "string",
+          "description": "Non-PII truncated label identifying the stable record key source (never a row number).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "value": {
+          "type": "string",
+          "description": "Manually entered plain-text comment or custom column value.",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who last modified the cell value (no email PII stored).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cell value was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cell value was last modified."
+        }
+      },
+      "required": [
+        "cellId",
+        "workspaceId",
+        "columnId",
+        "recordKey",
+        "recordIdLabel",
+        "value",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Root annotation workspace metadata per Zoho Analytics view."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Authorized workspace members with role metadata and isolated email PII."
+    },
+    "/workspaces/{workspaceId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/WorkspaceInvite" },
+      "description": "Admin-managed email allowlist for cross-device team collaboration."
+    },
+    "/workspaces/{workspaceId}/columns/{columnId}": {
+      "schema": { "$ref": "#/entities/CustomColumn" },
+      "description": "Custom editable columns appended after the read-only Zoho Analytics columns."
+    },
+    "/workspaces/{workspaceId}/cells/{cellId}": {
+      "schema": { "$ref": "#/entities/CustomCellValue" },
+      "description": "Persisted manual cell entries keyed strictly by {columnId}__{recordKey}."
+    }
+  }
+}
