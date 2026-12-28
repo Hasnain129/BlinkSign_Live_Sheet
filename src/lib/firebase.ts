@@ -72,8 +72,22 @@ export function handleFirestoreError(
 
 export function extractFirestoreErrorMessage(error: unknown): string {
   if (error instanceof Error) {
+    const rawMsg = error.message || '';
+    const lowerRaw = rawMsg.toLowerCase();
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+
+    if (lowerRaw.includes('auth/unauthorized-domain')) {
+      return `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains for project gen-lang-client-0459883385.`;
+    }
+    if (lowerRaw.includes('auth/popup-blocked')) {
+      return 'Browser blocked the authorization popup. Allow popups for this site and double-click the Comments cell again.';
+    }
+    if (lowerRaw.includes('auth/network-request-failed')) {
+      return 'Network error connecting to Firebase. Check your connection and try again.';
+    }
+
     try {
-      const parsed = JSON.parse(error.message) as Partial<FirestoreErrorInfo>;
+      const parsed = JSON.parse(rawMsg) as Partial<FirestoreErrorInfo>;
       if (parsed.error) {
         if (parsed.error.toLowerCase().includes('quota exceeded')) {
           return 'Database daily quota exceeded. It resets at midnight Pacific time.';
@@ -86,7 +100,7 @@ export function extractFirestoreErrorMessage(error: unknown): string {
     } catch {
       // Fall through to plain message
     }
-    return error.message;
+    return rawMsg;
   }
   return 'Unexpected database error.';
 }

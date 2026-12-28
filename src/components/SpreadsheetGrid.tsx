@@ -17,7 +17,6 @@ import {
   Loader2,
   Pencil,
   SlidersHorizontal,
-  Trash2,
 } from 'lucide-react';
 import type {
   CellRange,
@@ -76,8 +75,6 @@ interface SpreadsheetGridProps {
     value: string;
   }) => Promise<void>;
   onRequestCommentsAuth: () => void;
-  onRenameCustomColumn: (columnId: string) => void;
-  onDeleteCustomColumn: (columnId: string) => void;
 }
 
 export function SpreadsheetGrid({
@@ -103,8 +100,6 @@ export function SpreadsheetGrid({
   cellStatuses,
   onSaveCustomCell,
   onRequestCommentsAuth,
-  onRenameCustomColumn,
-  onDeleteCustomColumn,
 }: SpreadsheetGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
@@ -489,8 +484,8 @@ export function SpreadsheetGrid({
           {selection && activeColumn?.source === 'custom' && !activeCellValue && (
             <span className="text-[11px] text-slate-400 truncate select-none">
               {canEditCustomCells
-                ? 'Double-click cell or press Enter to add a note'
-                : 'Sign in with Google to edit custom columns'}
+                ? 'Double-click cell or press Enter to add a comment'
+                : 'Double-click cell to connect and edit comment'}
             </span>
           )}
         </div>
@@ -624,7 +619,7 @@ export function SpreadsheetGrid({
                     className="flex-1 min-w-0 flex items-center gap-1.5 text-left h-full"
                     title={
                       isCustom
-                        ? `${col.name} (Custom editable column) — double-click cells to edit`
+                        ? `${col.name} (Editable column) — double-click cells to edit`
                         : `${col.name} (${col.dataType}, read-only) — click to sort`
                     }
                   >
@@ -647,35 +642,6 @@ export function SpreadsheetGrid({
                       </span>
                     )}
                   </button>
-
-                  {isCustom && col.customColumnId && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRenameCustomColumn(col.customColumnId!);
-                        }}
-                        className="w-5 h-5 rounded flex items-center justify-center shrink-0 text-slate-500 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-slate-200/70 hover:text-slate-800 transition-opacity"
-                        aria-label={`Rename ${col.name}`}
-                        title={`Rename ${col.name}`}
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteCustomColumn(col.customColumnId!);
-                        }}
-                        className="w-5 h-5 rounded flex items-center justify-center shrink-0 text-slate-500 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#fce8e6] hover:text-[#c5221f] transition-opacity"
-                        aria-label={`Delete ${col.name}`}
-                        title={`Delete ${col.name}`}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </>
-                  )}
 
                   <button
                     type="button"
@@ -937,17 +903,6 @@ export function SpreadsheetGrid({
           textFilter={columnTextFilters[filterMenu.colIndex] ?? ''}
           sortDirection={
             sortState.columnIndex === filterMenu.colIndex ? sortState.direction : null
-          }
-          isCustomColumn={columns[filterMenu.colIndex].source === 'custom'}
-          onRenameColumn={
-            columns[filterMenu.colIndex].customColumnId
-              ? () => onRenameCustomColumn(columns[filterMenu.colIndex].customColumnId!)
-              : undefined
-          }
-          onDeleteColumn={
-            columns[filterMenu.colIndex].customColumnId
-              ? () => onDeleteCustomColumn(columns[filterMenu.colIndex].customColumnId!)
-              : undefined
           }
           onApplyTextFilter={(val) => onSetColumnTextFilter(filterMenu.colIndex, val)}
           onApplySelectedValues={(vals) => onSetColumnValueFilter(filterMenu.colIndex, vals)}

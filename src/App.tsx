@@ -3,7 +3,6 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
-  Cloud,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -11,20 +10,16 @@ import {
   Lock,
   Maximize2,
   Minimize2,
-  Plus,
   RefreshCw,
   ScrollText,
   Search,
   Table2,
-  Users,
   WifiOff,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth';
 import { AccessGate } from './components/AccessGate';
 import { ApiLogsPanel } from './components/ApiLogsPanel';
-import { CommentsAccessModal } from './components/CommentsAccessModal';
-import { ColumnNameModal, DeleteColumnModal } from './components/CustomColumnModal';
 import { SpreadsheetGrid } from './components/SpreadsheetGrid';
 import { auth, extractFirestoreErrorMessage, googleProvider } from './lib/firebase';
 import type {
@@ -56,11 +51,9 @@ import {
 } from './utils/apiClient';
 import {
   buildCellDocId,
-  createCustomColumn,
-  deleteCustomColumnWithCells,
+  DEFAULT_COMMENTS_COLUMN_ID,
   ensureWorkspaceInitialized,
   getAnnotationWorkspaceId,
-  renameCustomColumn,
   saveCustomCellValue,
   subscribeCustomCells,
   subscribeCustomColumns,
@@ -113,12 +106,11 @@ export default function App() {
   const [columnWidthByKey, setColumnWidthByKey] = useState<Record<string, number>>({});
   const [selection, setSelection] = useState<CellRange | null>(null);
 
-  // Firebase Firestore custom columns & comments state
+  // Firebase Firestore comments state
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
-  const [isWorkspaceAdmin, setIsWorkspaceAdmin] = useState(false);
   const [commentsWorkspaceReady, setCommentsWorkspaceReady] = useState(false);
-  const [commentsSigningIn, setCommentsSigningIn] = useState(false);
+  const [commentsLoading, setCommentsLoading] = useState(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
   const [customColumns, setCustomColumns] = useState<CustomColumnDef[]>([]);
   const [customCellsMap, setCustomCellsMap] = useState<Map<string, CustomCellDoc>>(
@@ -135,14 +127,6 @@ export default function App() {
   const [cellStatuses, setCellStatuses] = useState<
     Record<string, { state: CellSaveState; error?: string }>
   >({});
-
-  // Custom column modals
-  const [showAddColumnModal, setShowAddColumnModal] = useState(false);
-  const [renamingColumnId, setRenamingColumnId] = useState<string | null>(null);
-  const [deletingColumnId, setDeletingColumnId] = useState<string | null>(null);
-  const [columnModalSubmitting, setColumnModalSubmitting] = useState(false);
-  const [columnModalError, setColumnModalError] = useState<string | null>(null);
-  const [showAccessModal, setShowAccessModal] = useState(false);
 
   const rootContainerRef = useRef<HTMLDivElement>(null);
   const lastLoadedSyncRef = useRef<string | null>(null);
@@ -205,7 +189,6 @@ export default function App() {
       setFirebaseAuthReady(true);
       if (!user) {
         setCommentsWorkspaceReady(false);
-        setIsWorkspaceAdmin(false);
         setCustomColumns([]);
         setCustomCellsMap(new Map());
       }
@@ -220,20 +203,30 @@ export default function App() {
     [activeZohoWorkspaceId, activeZohoViewId],
   );
 
-  // Initialize workspace & default "Comments" column once when user signs into Google
+  // Initialize workspace & subscribe to existing custom columns & saved comments
   useEffect(() => {
     if (!authenticated || !firebaseAuthReady || !firebaseUser?.email) {
       setCommentsWorkspaceReady(false);
+      setCommentsLoading(false);
       return;
     }
     let active = true;
     let unsubColumns: (() => void) | null = null;
     let unsubCells: (() => void) | null = null;
+    let columnsLoaded = false;
+    let cellsLoaded = false;
+
+    const finishIfBothLoaded = () => {
+      if (active && columnsLoaded && cellsLoaded) {
+        setCommentsLoading(false);
+      }
+    };
 
     setCommentsError(null);
+    setCommentsLoading(true);
     (async () => {
       try {
-        const result = await ensureWorkspaceInitialized({
+        await ensureWorkspaceInitialized({
           workspaceId: annotationWorkspaceId,
           zohoWorkspaceId: activeZohoWorkspaceId,
           zohoViewId: activeZohoViewId,
@@ -241,22 +234,36 @@ export default function App() {
           email: firebaseUser.email!,
         });
         if (!active) return;
-        setIsWorkspaceAdmin(result.isAdmin);
         setCommentsWorkspaceReady(true);
 
         unsubColumns = subscribeCustomColumns(
           annotationWorkspaceId,
-          (cols) => setCustomColumns(cols),
-          (msg) => setCommentsError(extractFirestoreErrorMessage(new Error(msg))),
+          (cols) => {
+            setCustomColumns(cols);
+            columnsLoaded = true;
+            finishIfBothLoaded();
+          },
+          (msg) => {
+            setCommentsLoading(false);
+            setCommentsError(extractFirestoreErrorMessage(new Error(msg)));
+          },
         );
         unsubCells = subscribeCustomCells(
           annotationWorkspaceId,
-          (cellsMap) => setCustomCellsMap(cellsMap),
-          (msg) => setCommentsError(extractFirestoreErrorMessage(new Error(msg))),
+          (cellsMap) => {
+            setCustomCellsMap(cellsMap);
+            cellsLoaded = true;
+            finishIfBothLoaded();
+          },
+          (msg) => {
+            setCommentsLoading(false);
+            setCommentsError(extractFirestoreErrorMessage(new Error(msg)));
+          },
         );
       } catch (err) {
         if (!active) return;
         setCommentsWorkspaceReady(false);
+        setCommentsLoading(false);
         setCommentsError(extractFirestoreErrorMessage(err));
       }
     })();
@@ -632,90 +639,13 @@ export default function App() {
 
   const handleCommentsSignIn = async () => {
     setCommentsError(null);
-    setCommentsSigningIn(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in was canceled.';
+      const msg = extractFirestoreErrorMessage(err);
       if (!msg.includes('popup-closed-by-user')) {
         setCommentsError(msg);
       }
-    } finally {
-      setCommentsSigningIn(false);
-    }
-  };
-
-  const handleCommentsSignOut = async () => {
-    setShowAccessModal(false);
-    await signOut(auth).catch(() => {});
-  };
-
-  const handleOpenAddColumn = () => {
-    if (!firebaseUser || !commentsWorkspaceReady) {
-      void handleCommentsSignIn();
-      return;
-    }
-    setColumnModalError(null);
-    setShowAddColumnModal(true);
-  };
-
-  const handleCreateCustomColumn = async (name: string) => {
-    if (!firebaseUser) return;
-    setColumnModalSubmitting(true);
-    setColumnModalError(null);
-    try {
-      const maxOrder = customColumns.reduce((max, col) => Math.max(max, col.order), -1);
-      await createCustomColumn({
-        workspaceId: annotationWorkspaceId,
-        name,
-        order: maxOrder + 1,
-        uid: firebaseUser.uid,
-      });
-      setShowAddColumnModal(false);
-    } catch (err) {
-      setColumnModalError(extractFirestoreErrorMessage(err));
-    } finally {
-      setColumnModalSubmitting(false);
-    }
-  };
-
-  const handleRenameCustomColumnSubmit = async (name: string) => {
-    if (!renamingColumnId) return;
-    setColumnModalSubmitting(true);
-    setColumnModalError(null);
-    try {
-      await renameCustomColumn({
-        workspaceId: annotationWorkspaceId,
-        columnId: renamingColumnId,
-        name,
-      });
-      setRenamingColumnId(null);
-    } catch (err) {
-      setColumnModalError(extractFirestoreErrorMessage(err));
-    } finally {
-      setColumnModalSubmitting(false);
-    }
-  };
-
-  const handleConfirmDeleteCustomColumn = async () => {
-    if (!deletingColumnId) return;
-    setColumnModalSubmitting(true);
-    setColumnModalError(null);
-    try {
-      const cellIds: string[] = [];
-      customCellsMap.forEach((cell) => {
-        if (cell.columnId === deletingColumnId) cellIds.push(cell.cellId);
-      });
-      await deleteCustomColumnWithCells({
-        workspaceId: annotationWorkspaceId,
-        columnId: deletingColumnId,
-        cellIds,
-      });
-      setDeletingColumnId(null);
-    } catch (err) {
-      setColumnModalError(extractFirestoreErrorMessage(err));
-    } finally {
-      setColumnModalSubmitting(false);
     }
   };
 
@@ -727,7 +657,9 @@ export default function App() {
       value: string;
     }) => {
       if (!firebaseUser || !commentsWorkspaceReady) {
-        setCommentsError('Sign in with Google to save custom column values.');
+        setCommentsError(
+          'Comments backend migration is pending project upgrade. Double-click any Comments cell to connect for saving.',
+        );
         return;
       }
       const cellId = buildCellDocId(params.columnId, params.recordKey);
@@ -788,7 +720,25 @@ export default function App() {
     [firebaseUser, commentsWorkspaceReady, annotationWorkspaceId, customCellsMap],
   );
 
-  // Merge original read-only Zoho columns with persistent custom editable columns
+  // Always display permanent Comments column immediately after the last Zoho column
+  // (and preserve any existing Firestore custom columns without exposing add/rename/delete UI)
+  const effectiveCustomColumns = useMemo<CustomColumnDef[]>(() => {
+    if (customColumns.length > 0) return customColumns;
+    return [
+      {
+        id: DEFAULT_COMMENTS_COLUMN_ID,
+        workspaceId: annotationWorkspaceId,
+        name: 'Comments',
+        order: 0,
+        isDefault: true,
+        createdByUid: '',
+        createdAtMs: 0,
+        updatedAtMs: 0,
+      },
+    ];
+  }, [customColumns, annotationWorkspaceId]);
+
+  // Merge original read-only Zoho columns with persistent editable Comments column
   const unifiedColumns = useMemo<UnifiedColumn[]>(() => {
     const zohoCols: UnifiedColumn[] = (sheetData?.columns ?? []).map((col, idx) => ({
       ...col,
@@ -796,7 +746,7 @@ export default function App() {
       source: 'zoho',
     }));
     const offset = zohoCols.length;
-    const customCols: UnifiedColumn[] = customColumns.map((col, idx) => ({
+    const customCols: UnifiedColumn[] = effectiveCustomColumns.map((col, idx) => ({
       key: `custom_${col.id}`,
       name: col.name,
       index: offset + idx,
@@ -806,29 +756,22 @@ export default function App() {
       isDefault: col.isDefault,
     }));
     return [...zohoCols, ...customCols];
-  }, [sheetData?.columns, customColumns]);
+  }, [sheetData?.columns, effectiveCustomColumns]);
 
-  // Merge Zoho rows with Firestore custom cell values matched strictly by stable recordKey
+  // Merge Zoho rows with Firestore saved cell values matched strictly by stable recordKey
   const mergedRows = useMemo<IndexedDisplayRow[]>(() => {
     if (!sheetData) return [];
     const zohoCount = sheetData.columns.length;
-    const customCount = customColumns.length;
+    const customCount = effectiveCustomColumns.length;
     return sheetData.rows.map((zohoRow, rowIdx) => {
       const recordKey = rowKeyInfo.recordKeys[rowIdx] ?? '';
       const recordIdLabel = rowKeyInfo.recordIdLabels[rowIdx] ?? '';
-      if (customCount === 0) {
-        return {
-          recordKey,
-          recordIdLabel,
-          values: zohoRow,
-        };
-      }
       const values: CellValue[] = new Array(zohoCount + customCount);
       for (let c = 0; c < zohoCount; c++) {
         values[c] = zohoRow[c] ?? null;
       }
       for (let k = 0; k < customCount; k++) {
-        const col = customColumns[k];
+        const col = effectiveCustomColumns[k];
         const cellVal = recordKey
           ? customCellsMap.get(buildCellDocId(col.id, recordKey))?.value ?? null
           : null;
@@ -840,7 +783,7 @@ export default function App() {
         values,
       };
     });
-  }, [sheetData, customColumns, customCellsMap, rowKeyInfo]);
+  }, [sheetData, effectiveCustomColumns, customCellsMap, rowKeyInfo]);
 
   const mergedMatrixForFilter = useMemo(
     () => mergedRows.map((r) => r.values),
@@ -1143,39 +1086,6 @@ export default function App() {
                 </span>
               )}
 
-              {firebaseUser && commentsWorkspaceReady ? (
-                <button
-                  type="button"
-                  onClick={() => setShowAccessModal(true)}
-                  className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-[#d0d7de] rounded-md hover:bg-[#f1f3f4] transition-colors whitespace-nowrap shrink-0"
-                  title={`Firestore comments synced as ${firebaseUser.email ?? 'signed-in user'}`}
-                >
-                  <Users className="w-3.5 h-3.5 text-[#188038]" />
-                  <span className="hidden lg:inline">Access</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleCommentsSignIn()}
-                  disabled={commentsSigningIn}
-                  className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[#1a73e8] bg-white border border-[#c2d7fa] rounded-md hover:bg-[#e8f0fe] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                  title="Sign in with Google to load and save permanent custom columns & comments"
-                >
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span>{commentsSigningIn ? 'Connecting...' : 'Sync Comments'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={handleOpenAddColumn}
-                className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 bg-white border border-[#d0d7de] rounded-md hover:bg-[#f1f3f4] transition-colors whitespace-nowrap shrink-0"
-                title="Add a permanent editable custom column"
-              >
-                <Plus className="w-3.5 h-3.5 text-[#188038]" />
-                <span>Add Column</span>
-              </button>
-
               <div className="h-5 w-px bg-[#dadce0] mx-0.5 hidden sm:block" />
 
               <button
@@ -1347,26 +1257,47 @@ export default function App() {
             </div>
           )}
 
-          {/* Firestore Comments Sync Error Notice */}
+          {/* Firestore Comments Loading / Connection / Error Notice */}
+          {commentsLoading && !commentsError && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="shrink-0 px-4 py-1.5 bg-[#f1f6fd] border-b border-[#c2d7fa] flex items-center gap-2 text-xs text-[#174ea6]"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>Loading saved custom columns and comments from Firestore...</span>
+            </div>
+          )}
+
+          {!commentsLoading && !commentsError && firebaseAuthReady && !firebaseUser && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="shrink-0 px-4 py-2 bg-[#fef7e0] border-b border-[#fbbc04]/40 flex items-center justify-between gap-3 text-xs text-[#8a5300]"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug">
+                  Saved custom columns and comments are not loaded yet on this domain because
+                  server-side Firebase Admin access is still blocked on the Starter Tier project.
+                  Double-click any cell in the Comments column to connect and load existing data.
+                </span>
+              </div>
+            </div>
+          )}
+
           {commentsError && (
             <div
               role="alert"
-              className="shrink-0 px-4 py-2 bg-[#fef7e0] border-b border-[#fbbc04]/40 flex items-center justify-between gap-3 text-xs text-[#b06000]"
+              className="shrink-0 px-4 py-2 bg-[#fef7e0] border-b border-[#fbbc04]/40 flex items-start justify-between gap-3 text-xs text-[#8a5300]"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span className="truncate">Comments database: {commentsError}</span>
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words leading-snug">
+                  Comments database: {commentsError}
+                </span>
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                {!firebaseUser && (
-                  <button
-                    type="button"
-                    onClick={() => void handleCommentsSignIn()}
-                    className="font-semibold underline whitespace-nowrap"
-                  >
-                    Sign in
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setCommentsError(null)}
@@ -1485,14 +1416,6 @@ export default function App() {
               cellStatuses={cellStatuses}
               onSaveCustomCell={handleSaveCustomCell}
               onRequestCommentsAuth={() => void handleCommentsSignIn()}
-              onRenameCustomColumn={(colId) => {
-                setColumnModalError(null);
-                setRenamingColumnId(colId);
-              }}
-              onDeleteCustomColumn={(colId) => {
-                setColumnModalError(null);
-                setDeletingColumnId(colId);
-              }}
             />
           )}
 
@@ -1518,9 +1441,8 @@ export default function App() {
               </span>
               <span className="font-mono">
                 {unifiedColumns.length} columns
-                {customColumns.length > 0 ? ` (${customColumns.length} custom)` : ''}
               </span>
-              {rowKeyInfo.strategyLabel && customColumns.length > 0 && (
+              {rowKeyInfo.strategyLabel && effectiveCustomColumns.length > 0 && (
                 <>
                   <span aria-hidden="true" className="text-slate-300 hidden lg:inline">
                     ·
@@ -1585,55 +1507,6 @@ export default function App() {
             </div>
           </footer>
         </>
-
-      {/* Custom Column Modals */}
-      {showAddColumnModal && (
-        <ColumnNameModal
-          mode="create"
-          existingNames={unifiedColumns.map((c) => c.name)}
-          submitting={columnModalSubmitting}
-          error={columnModalError}
-          onSubmit={(name) => void handleCreateCustomColumn(name)}
-          onClose={() => setShowAddColumnModal(false)}
-        />
-      )}
-
-      {renamingColumnId && (
-        <ColumnNameModal
-          mode="rename"
-          initialName={customColumns.find((c) => c.id === renamingColumnId)?.name ?? ''}
-          existingNames={unifiedColumns.map((c) => c.name)}
-          submitting={columnModalSubmitting}
-          error={columnModalError}
-          onSubmit={(name) => void handleRenameCustomColumnSubmit(name)}
-          onClose={() => setRenamingColumnId(null)}
-        />
-      )}
-
-      {deletingColumnId && (
-        <DeleteColumnModal
-          columnName={customColumns.find((c) => c.id === deletingColumnId)?.name ?? 'Custom Column'}
-          savedCellCount={
-            Array.from(customCellsMap.values()).filter((cell) => cell.columnId === deletingColumnId)
-              .length
-          }
-          submitting={columnModalSubmitting}
-          error={columnModalError}
-          onConfirm={() => void handleConfirmDeleteCustomColumn()}
-          onClose={() => setDeletingColumnId(null)}
-        />
-      )}
-
-      {showAccessModal && firebaseUser && (
-        <CommentsAccessModal
-          workspaceId={annotationWorkspaceId}
-          currentUid={firebaseUser.uid}
-          currentEmail={firebaseUser.email ?? ''}
-          isAdmin={isWorkspaceAdmin}
-          onSignOut={() => void handleCommentsSignOut()}
-          onClose={() => setShowAccessModal(false)}
-        />
-      )}
     </div>
   );
 }
