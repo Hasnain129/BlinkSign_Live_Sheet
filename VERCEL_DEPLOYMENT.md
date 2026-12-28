@@ -101,3 +101,13 @@ Because of this:
 - **Custom columns, comments, Google Sign-In, and authorized invites** continue working 100% identically via client-side Firebase SDK + existing `firestore.rules`.
 - **Server-side Zoho snapshot caching & sync locking on Vercel** currently use per-instance memory and `/tmp` storage rather than server-side Firestore.
 - **If you want cross-instance shared Zoho snapshots and distributed sync locks in Firestore on Vercel:** upgrade the project to a user-owned Google Cloud project (see [Starter Tier documentation](https://docs.cloud.google.com/docs/starter-tier) and [Google Cloud Console](https://console.cloud.google.com/welcome)), or connect a hosted KV store such as Upstash Redis.
+
+---
+
+## 7. Production Deployment Notes
+
+- **Connected Repository:** `Hasnain129/BlinkSign_Live_Sheet` (`main` branch)
+- **Dependency Alignment:** `package.json` and `package-lock.json` pin `esbuild` to `^0.28.0` (resolved `0.28.2`) for full compatibility with Vite 8, `@tailwindcss/vite`, `@vitejs/plugin-react`, and `tsx`.
+- **Recommended Runtime:** Node.js `24.x` in Vercel Project Settings → General.
+- **Deployment Trigger:** Updated `2026-12-28` to trigger a fresh Vercel production deployment.
+
