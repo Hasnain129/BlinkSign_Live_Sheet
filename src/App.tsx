@@ -1176,18 +1176,6 @@ export default function App() {
                 <span>Add Column</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => void syncData('manual')}
-                disabled={jobState?.running || !configStatus?.configured}
-                className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-[#188038] hover:bg-[#137333] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${jobState?.running ? 'animate-spin' : ''}`}
-                />
-                <span>{jobState?.running ? 'Syncing...' : 'Manual Refresh'}</span>
-              </button>
-
               <div className="h-5 w-px bg-[#dadce0] mx-0.5 hidden sm:block" />
 
               <button
