@@ -1,0 +1,320 @@
+name: Zoho Live Sheet Daily Sync
+
+on:
+  schedule:
+    # 09:00 AM Asia/Karachi (UTC+5)
+    - cron: '0 4 * * *'
+    # 03:00 PM Asia/Karachi (UTC+5)
+    - cron: '0 10 * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Manual test mode (resume pending job, or run deduplicated slot)'
+        required: true
+        default: 'resume'
+        type: choice
+        options:
+          - resume
+          - slot-0900
+          - slot-1500
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zoho-live-sheet-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Zoho Analytics Snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Validate configuration and resolve sync mode
+        id: config
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_EXPR: ${{ github.event.schedule }}
+          DISPATCH_ACTION: ${{ github.event.inputs.action }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APP_URL}" ]]; then
+            echo "::error::Missing required GitHub Actions secret APP_URL (e.g. https://blinksign-live-sheet.vercel.app)."
+            exit 1
+          fi
+          if [[ -z "${CRON_SECRET}" ]]; then
+            echo "::error::Missing required GitHub Actions secret CRON_SECRET."
+            exit 1
+          fi
+
+          BASE_URL="${APP_URL%/}"
+          if [[ ! "${BASE_URL}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/.*)?$ ]]; then
+            echo "::error::APP_URL must be a valid https:// URL without trailing query parameters."
+            exit 1
+          fi
+
+          MODE=""
+          SLOT=""
+          LABEL=""
+
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            if [[ "${SCHEDULE_EXPR}" == "0 4 * * *" ]]; then
+              MODE="start"
+              SLOT="0900"
+              LABEL="Scheduled 09:00 AM Asia/Karachi (04:00 UTC)"
+            elif [[ "${SCHEDULE_EXPR}" == "0 10 * * *" ]]; then
+              MODE="start"
+              SLOT="1500"
+              LABEL="Scheduled 03:00 PM Asia/Karachi (10:00 UTC)"
+            else
+              echo "::error::Unrecognized cron expression: ${SCHEDULE_EXPR}"
+              exit 1
+            fi
+          else
+            case "${DISPATCH_ACTION:-resume}" in
+              resume)
+                MODE="resume"
+                SLOT=""
+                LABEL="Manual test: Resume pending job only"
+                ;;
+              slot-0900)
+                MODE="start"
+                SLOT="0900"
+                LABEL="Manual test: Deduplicated 09:00 AM slot (0900)"
+                ;;
+              slot-1500)
+                MODE="start"
+                SLOT="1500"
+                LABEL="Manual test: Deduplicated 03:00 PM slot (1500)"
+                ;;
+              *)
+                echo "::error::Unsupported manual action: ${DISPATCH_ACTION}"
+                exit 1
+                ;;
+            esac
+          fi
+
+          {
+            echo "base_url=${BASE_URL}"
+            echo "mode=${MODE}"
+            echo "slot=${SLOT}"
+            echo "label=${LABEL}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Sync trigger: ${LABEL}"
+          echo "Target host:  ${BASE_URL}"
+
+      - name: Trigger or resume Zoho Bulk Export until completion
+        env:
+          BASE_URL: ${{ steps.config.outputs.base_url }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          MODE: ${{ steps.config.outputs.mode }}
+          SLOT: ${{ steps.config.outputs.slot }}
+          LABEL: ${{ steps.config.outputs.label }}
+        run: |
+          set -euo pipefail
+
+          POLL_INTERVAL_SECONDS=30
+          MAX_CONSECUTIVE_ERRORS=5
+          START_EPOCH="$(date +%s)"
+          # Leave a 90s buffer before the 30-minute workflow timeout for clean reporting
+          DEADLINE_EPOCH="$((START_EPOCH + 1710))"
+
+          CURRENT_MODE="${MODE}"
+          ACTIVE_JOB_ID=""
+          CONSECUTIVE_ERRORS=0
+          POLL_NUM=0
+          TMP_BODY="$(mktemp)"
+          trap 'rm -f "${TMP_BODY}"' EXIT
+
+          write_summary() {
+            local status="$1"
+            local job_id="${2:-—}"
+            local job_status="${3:-—}"
+            local rows="${4:-—}"
+            local cols="${5:-—}"
+            local synced_at="${6:-—}"
+            local note="${7:-}"
+            local elapsed="$(( $(date +%s) - START_EPOCH ))"
+            {
+              echo "### Zoho Live Sheet Sync — ${status}"
+              echo ""
+              echo "| Field | Value |"
+              echo "| --- | --- |"
+              echo "| Trigger | ${LABEL} |"
+              echo "| Job ID | \`${job_id}\` |"
+              echo "| Export Status | ${job_status} |"
+              echo "| Rows | ${rows} |"
+              echo "| Columns | ${cols} |"
+              echo "| Completed / Synced At | ${synced_at} |"
+              echo "| Workflow Elapsed | ${elapsed}s |"
+              if [[ -n "${note}" ]]; then
+                echo "| Note | ${note} |"
+              fi
+            } >> "${GITHUB_STEP_SUMMARY}"
+          }
+
+          elapsed_str() {
+            local sec="$(( $(date +%s) - START_EPOCH ))"
+            printf "%dm%02ds" "$((sec / 60))" "$((sec % 60))"
+          }
+
+          while true; do
+            NOW_EPOCH="$(date +%s)"
+            if (( NOW_EPOCH >= DEADLINE_EPOCH )); then
+              MSG="Workflow reached the 30-minute safety limit while Zoho job ${ACTIVE_JOB_ID:-unknown} was still processing. Previous successful dataset was retained."
+              echo "::error::${MSG}"
+              write_summary "Timed Out" "${ACTIVE_JOB_ID:-unknown}" "TIMEOUT" "—" "—" "—" "${MSG}"
+              exit 1
+            fi
+
+            POLL_NUM="$((POLL_NUM + 1))"
+
+            if [[ "${CURRENT_MODE}" == "resume" ]]; then
+              if [[ -n "${ACTIVE_JOB_ID}" && "${ACTIVE_JOB_ID}" =~ ^[0-9]{4,32}$ ]]; then
+                URL="${BASE_URL}/api/cron/sync?mode=resume&jobId=${ACTIVE_JOB_ID}&maxWaitMs=5000"
+              else
+                URL="${BASE_URL}/api/cron/sync?mode=resume&maxWaitMs=5000"
+              fi
+            else
+              URL="${BASE_URL}/api/cron/sync?slot=${SLOT}&maxWaitMs=15000"
+            fi
+
+            echo "[Attempt #${POLL_NUM} | $(elapsed_str)] POST ${URL}"
+
+            HTTP_CODE=""
+            if ! HTTP_CODE="$(curl -sS --max-time 60 -o "${TMP_BODY}" -w '%{http_code}' -X POST "${URL}" \
+              -H "Authorization: Bearer ${CRON_SECRET}" \
+              -H "Content-Type: application/json" \
+              -d '{}')"; then
+              CONSECUTIVE_ERRORS="$((CONSECUTIVE_ERRORS + 1))"
+              echo "::warning::Network or curl error contacting sync endpoint (consecutive errors: ${CONSECUTIVE_ERRORS}/${MAX_CONSECUTIVE_ERRORS})."
+              if (( CONSECUTIVE_ERRORS >= MAX_CONSECUTIVE_ERRORS )); then
+                MSG="Aborting after ${MAX_CONSECUTIVE_ERRORS} consecutive network errors. Previous successful dataset was retained."
+                echo "::error::${MSG}"
+                write_summary "Failed" "${ACTIVE_JOB_ID:-unknown}" "NETWORK ERROR" "—" "—" "—" "${MSG}"
+                exit 1
+              fi
+              # If the initial start request timed out after creating a job on Zoho, switch to resume
+              # only if we already received an ACTIVE_JOB_ID; otherwise re-calling the same slot is
+              # protected by Firestore slot/pending-job deduplication.
+              if [[ -n "${ACTIVE_JOB_ID}" ]]; then
+                CURRENT_MODE="resume"
+              fi
+              sleep "${POLL_INTERVAL_SECONDS}"
+              continue
+            fi
+
+            if ! jq -e . "${TMP_BODY}" >/dev/null 2>&1; then
+              BODY_PREVIEW="$(head -c 200 "${TMP_BODY}" | tr '\n' ' ')"
+              echo "::warning::Non-JSON response (HTTP ${HTTP_CODE}): ${BODY_PREVIEW}"
+              if [[ "${HTTP_CODE}" == "400" || "${HTTP_CODE}" == "401" || "${HTTP_CODE}" == "403" || "${HTTP_CODE}" == "404" ]]; then
+                MSG="Non-retryable HTTP ${HTTP_CODE} error from sync endpoint. Verify APP_URL and CRON_SECRET."
+                echo "::error::${MSG}"
+                write_summary "Failed" "${ACTIVE_JOB_ID:-unknown}" "HTTP ${HTTP_CODE}" "—" "—" "—" "${MSG}"
+                exit 1
+              fi
+              CONSECUTIVE_ERRORS="$((CONSECUTIVE_ERRORS + 1))"
+              if (( CONSECUTIVE_ERRORS >= MAX_CONSECUTIVE_ERRORS )); then
+                MSG="Aborting after ${MAX_CONSECUTIVE_ERRORS} consecutive non-JSON/error responses (last HTTP ${HTTP_CODE}). Previous successful dataset was retained."
+                echo "::error::${MSG}"
+                write_summary "Failed" "${ACTIVE_JOB_ID:-unknown}" "HTTP ${HTTP_CODE}" "—" "—" "—" "${MSG}"
+                exit 1
+              fi
+              sleep "${POLL_INTERVAL_SECONDS}"
+              continue
+            fi
+
+            OK="$(jq -r '.ok // false' "${TMP_BODY}")"
+            FATAL="$(jq -r '.fatal // false' "${TMP_BODY}")"
+            SKIPPED="$(jq -r '.skipped // false' "${TMP_BODY}")"
+            PHASE="$(jq -r '.phase // "unknown"' "${TMP_BODY}")"
+            JOB_ID="$(jq -r '.jobId // ""' "${TMP_BODY}")"
+            JOB_CODE="$(jq -r '.jobCode // ""' "${TMP_BODY}")"
+            JOB_STATUS="$(jq -r '.jobStatus // ""' "${TMP_BODY}")"
+            REUSED="$(jq -r '.reusedExistingJob // false' "${TMP_BODY}")"
+            ROW_COUNT="$(jq -r '.rowCount // ""' "${TMP_BODY}")"
+            COL_COUNT="$(jq -r '.columnCount // ""' "${TMP_BODY}")"
+            SYNCED_AT="$(jq -r '.syncedAt // ""' "${TMP_BODY}")"
+            MESSAGE="$(jq -r '.message // ""' "${TMP_BODY}")"
+            ERR_MSG="$(jq -r '.error // ""' "${TMP_BODY}")"
+
+            if [[ "${HTTP_CODE}" == "400" || "${HTTP_CODE}" == "401" || "${HTTP_CODE}" == "403" || "${HTTP_CODE}" == "404" ]]; then
+              MSG="Non-retryable HTTP ${HTTP_CODE}: ${ERR_MSG:-Check APP_URL and CRON_SECRET configuration.}"
+              echo "::error::${MSG}"
+              write_summary "Failed" "${ACTIVE_JOB_ID:-none}" "HTTP ${HTTP_CODE}" "—" "—" "—" "${MSG}"
+              exit 1
+            fi
+
+            if [[ "${HTTP_CODE}" == "503" && "${ERR_MSG}" == *"CRON_SECRET is configured"* ]]; then
+              MSG="Server endpoint is disabled: ${ERR_MSG}"
+              echo "::error::${MSG}"
+              write_summary "Failed" "${ACTIVE_JOB_ID:-none}" "HTTP 503" "—" "—" "—" "${MSG}"
+              exit 1
+            fi
+
+            if [[ "${FATAL}" == "true" || "${JOB_CODE}" == "1003" ]]; then
+              MSG="Zoho export failed permanently (${JOB_CODE:-fatal}): ${ERR_MSG:-Job failed on Zoho Analytics.} Previous successful dataset was retained."
+              echo "::error::${MSG}"
+              write_summary "Failed" "${ACTIVE_JOB_ID:-${JOB_ID:-unknown}}" "${JOB_CODE:-1003} ${JOB_STATUS}" "—" "—" "—" "${MSG}"
+              exit 1
+            fi
+
+            if [[ "${HTTP_CODE}" -ge 500 || "${HTTP_CODE}" == "429" || "${HTTP_CODE}" == "408" || "${OK}" != "true" ]]; then
+              CONSECUTIVE_ERRORS="$((CONSECUTIVE_ERRORS + 1))"
+              echo "::warning::Transient error (HTTP ${HTTP_CODE}, consecutive ${CONSECUTIVE_ERRORS}/${MAX_CONSECUTIVE_ERRORS}): ${ERR_MSG:-${MESSAGE:-unknown error}}"
+              if (( CONSECUTIVE_ERRORS >= MAX_CONSECUTIVE_ERRORS )); then
+                MSG="Aborting after ${MAX_CONSECUTIVE_ERRORS} consecutive transient errors. Last error: ${ERR_MSG:-HTTP ${HTTP_CODE}}. Previous successful dataset was retained."
+                echo "::error::${MSG}"
+                write_summary "Failed" "${ACTIVE_JOB_ID:-${JOB_ID:-unknown}}" "HTTP ${HTTP_CODE}" "—" "—" "—" "${MSG}"
+                exit 1
+              fi
+              if [[ -n "${ACTIVE_JOB_ID}" ]]; then
+                CURRENT_MODE="resume"
+              fi
+              sleep "${POLL_INTERVAL_SECONDS}"
+              continue
+            fi
+
+            # Successful HTTP 200 response resets the transient error counter
+            CONSECUTIVE_ERRORS=0
+
+            if [[ -n "${JOB_ID}" && "${JOB_ID}" =~ ^[0-9]{4,32}$ ]]; then
+              ACTIVE_JOB_ID="${JOB_ID}"
+            fi
+
+            if [[ "${PHASE}" == "completed" ]]; then
+              if [[ "${SKIPPED}" == "true" ]]; then
+                echo "Skipped duplicate run: ${JOB_STATUS} — ${MESSAGE}"
+                write_summary "Skipped (Already Executed)" "—" "${JOB_STATUS}" "—" "—" "—" "${MESSAGE}"
+                exit 0
+              fi
+              COMPLETION_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+              echo "Sync completed successfully!"
+              echo "  Job ID:        ${ACTIVE_JOB_ID:-inline}"
+              echo "  Status:        ${JOB_CODE:-1004} — ${JOB_STATUS:-JOB COMPLETED}"
+              echo "  Reused Job:    ${REUSED}"
+              echo "  Rows:          ${ROW_COUNT:-unknown}"
+              echo "  Columns:       ${COL_COUNT:-unknown}"
+              echo "  Synced At:     ${SYNCED_AT:-${COMPLETION_UTC}}"
+              echo "  Completed At:  ${COMPLETION_UTC}"
+              write_summary "Completed" "${ACTIVE_JOB_ID:-inline}" "${JOB_CODE:-1004} — ${JOB_STATUS:-JOB COMPLETED}" "${ROW_COUNT:-unknown}" "${COL_COUNT:-unknown}" "${SYNCED_AT:-${COMPLETION_UTC}}" "Reused existing job: ${REUSED}"
+              exit 0
+            fi
+
+            if [[ "${SKIPPED}" == "true" && "${PHASE}" == "idle" ]]; then
+              echo "No pending Zoho export job to resume (${JOB_STATUS})."
+              write_summary "Skipped (No Pending Job)" "—" "${JOB_STATUS}" "—" "—" "—" "${MESSAGE}"
+              exit 0
+            fi
+
+            # Still processing (phase == "polling"): ALWAYS switch to resume mode so we never create a second job
+            CURRENT_MODE="resume"
+            echo "  Job ID: ${ACTIVE_JOB_ID:-pending} | Code: ${JOB_CODE:-pending} | Status: ${JOB_STATUS:-PROCESSING} | Reused: ${REUSED} | Next poll in ${POLL_INTERVAL_SECONDS}s"
+            sleep "${POLL_INTERVAL_SECONDS}"
+          done

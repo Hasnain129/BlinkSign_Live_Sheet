@@ -33,6 +33,8 @@ export interface DistributedSyncState {
   lastSyncFailedAt: string | null;
   consecutiveFailures: number;
   retryScheduled: boolean;
+  lastScheduledSlotKey: string | null;
+  lastScheduledSlotAt: string | null;
 }
 
 interface FirestoreSnapshotMeta {
@@ -102,8 +104,6 @@ const META_RECHECK_INTERVAL_MS = 60_000; // Check tiny 1 KB meta doc at most onc
 const SYNC_STATE_RECHECK_MS = 15_000; // Throttle warm status doc reads to protect Spark free quotas
 
 const TMP_BASE_DIR = path.resolve(os.tmpdir(), 'zoho-live-sheet');
-const TMP_SNAPSHOT_FILE = path.resolve(TMP_BASE_DIR, 'latest-snapshot.json');
-const TMP_SNAPSHOT_TEMP_FILE = path.resolve(TMP_BASE_DIR, 'latest-snapshot.tmp.json');
 const LOCK_FILE = path.resolve(TMP_BASE_DIR, 'sync-lock.json');
 
 interface CachedSnapshotEntry {
@@ -129,8 +129,38 @@ function isServerless(): boolean {
 
 export function getZohoSnapshotKey(workspaceId: string, viewId: string): string {
   const safeWs = (workspaceId || '1700113000001852001').replace(/[^0-9]/g, '');
-  const safeView = (viewId || '1700113000087725444').replace(/[^0-9]/g, '');
+  const safeView = (viewId || '1700113000088101002').replace(/[^0-9]/g, '');
   return `zoho_${safeWs}_${safeView}`.slice(0, 128);
+}
+
+function sanitizeWorkspaceKey(rawKey?: string): string {
+  return (rawKey ?? '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+}
+
+function parseScopeFromWorkspaceKey(workspaceKey?: string): {
+  workspaceId?: string;
+  viewId?: string;
+} {
+  const match = /^zoho_(\d+)_(\d+)$/.exec((workspaceKey ?? '').trim());
+  if (!match) return {};
+  return { workspaceId: match[1], viewId: match[2] };
+}
+
+function matchesWorkspaceKey(payload: SheetDataPayload, workspaceKey?: string): boolean {
+  const scope = parseScopeFromWorkspaceKey(workspaceKey);
+  if (scope.workspaceId && payload.workspaceId !== scope.workspaceId) return false;
+  if (scope.viewId && payload.viewId !== scope.viewId) return false;
+  return true;
+}
+
+function resolveTmpSnapshotPaths(workspaceKey?: string): { filePath: string; tempPath: string } {
+  const safeKey = sanitizeWorkspaceKey(workspaceKey);
+  const fileName = safeKey ? `latest-snapshot-${safeKey}.json` : 'latest-snapshot.json';
+  const tempName = safeKey ? `latest-snapshot-${safeKey}.tmp.json` : 'latest-snapshot.tmp.json';
+  return {
+    filePath: path.resolve(TMP_BASE_DIR, fileName),
+    tempPath: path.resolve(TMP_BASE_DIR, tempName),
+  };
 }
 
 function tryGetFirestore(): Firestore | null {
@@ -175,16 +205,19 @@ function assertInsideTmpDir(targetPath: string): void {
   }
 }
 
-function readTmpSnapshot(): PersistedSnapshotRecord | null {
+function readTmpSnapshot(workspaceKey?: string): PersistedSnapshotRecord | null {
   try {
-    assertInsideTmpDir(TMP_SNAPSHOT_FILE);
-    if (!fs.existsSync(TMP_SNAPSHOT_FILE)) return null;
-    const raw = fs.readFileSync(TMP_SNAPSHOT_FILE, 'utf8');
+    const safeKey = sanitizeWorkspaceKey(workspaceKey);
+    const { filePath } = resolveTmpSnapshotPaths(safeKey);
+    assertInsideTmpDir(filePath);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedSnapshotRecord>;
     if (
       parsed.version !== 1 ||
       !parsed.payload ||
-      !isValidSnapshotPayload(parsed.payload)
+      !isValidSnapshotPayload(parsed.payload) ||
+      !matchesWorkspaceKey(parsed.payload, safeKey)
     ) {
       return null;
     }
@@ -203,12 +236,20 @@ function readTmpSnapshot(): PersistedSnapshotRecord | null {
   }
 }
 
-function writeTmpSnapshot(record: Omit<PersistedSnapshotRecord, 'version' | 'savedAt'>): void {
+function writeTmpSnapshot(
+  record: Omit<PersistedSnapshotRecord, 'version' | 'savedAt'>,
+  workspaceKey?: string,
+): void {
   if (!isValidSnapshotPayload(record.payload)) return;
   try {
+    const resolvedKey =
+      sanitizeWorkspaceKey(workspaceKey) ||
+      getZohoSnapshotKey(record.payload.workspaceId, record.payload.viewId);
+    if (!matchesWorkspaceKey(record.payload, resolvedKey)) return;
     ensureTmpDir();
-    assertInsideTmpDir(TMP_SNAPSHOT_FILE);
-    assertInsideTmpDir(TMP_SNAPSHOT_TEMP_FILE);
+    const { filePath, tempPath } = resolveTmpSnapshotPaths(resolvedKey);
+    assertInsideTmpDir(filePath);
+    assertInsideTmpDir(tempPath);
     const serialized: PersistedSnapshotRecord = {
       version: 1,
       payload: record.payload,
@@ -216,8 +257,8 @@ function writeTmpSnapshot(record: Omit<PersistedSnapshotRecord, 'version' | 'sav
       nextScheduledSyncAt: record.nextScheduledSyncAt,
       savedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(TMP_SNAPSHOT_TEMP_FILE, JSON.stringify(serialized), 'utf8');
-    fs.renameSync(TMP_SNAPSHOT_TEMP_FILE, TMP_SNAPSHOT_FILE);
+    fs.writeFileSync(tempPath, JSON.stringify(serialized), 'utf8');
+    fs.renameSync(tempPath, filePath);
   } catch {
     // Non-fatal secondary warm cache failure
   }
@@ -226,23 +267,29 @@ function writeTmpSnapshot(record: Omit<PersistedSnapshotRecord, 'version' | 'sav
 /**
  * Synchronous secondary cache reader used on boot and warm cache hits.
  * Primary durable source of truth across Vercel instances is Firestore (`loadDurableSnapshotAsync`).
+ * Always scoped by `workspaceKey` so snapshots from different View IDs can never mix.
  */
-export function loadDurableSnapshot(): PersistedSnapshotRecord | null {
+export function loadDurableSnapshot(workspaceKey?: string): PersistedSnapshotRecord | null {
   if (isServerless()) {
-    return readTmpSnapshot() ?? loadPersistedSnapshot();
+    return readTmpSnapshot(workspaceKey) ?? loadPersistedSnapshot(workspaceKey);
   }
-  return loadPersistedSnapshot();
+  return loadPersistedSnapshot(workspaceKey);
 }
 
 export function saveDurableSnapshot(
   record: Omit<PersistedSnapshotRecord, 'version' | 'savedAt'>,
+  workspaceKey?: string,
 ): void {
   if (!isValidSnapshotPayload(record.payload)) return;
+  const resolvedKey =
+    sanitizeWorkspaceKey(workspaceKey) ||
+    getZohoSnapshotKey(record.payload.workspaceId, record.payload.viewId);
+  if (!matchesWorkspaceKey(record.payload, resolvedKey)) return;
   if (isServerless()) {
-    writeTmpSnapshot(record);
+    writeTmpSnapshot(record, resolvedKey);
     return;
   }
-  savePersistedSnapshot(record);
+  savePersistedSnapshot(record, resolvedKey);
 }
 
 export function clearInMemoryDurableCaches(workspaceKey?: string): void {
@@ -351,6 +398,19 @@ export async function saveDurableSnapshotAsync(
     };
   }
 
+  if (!matchesWorkspaceKey(record.payload, workspaceKey)) {
+    return {
+      persistedToFirestore: false,
+      deduped: false,
+      snapshotId: null,
+      chunkCount: 0,
+      rawBytes: 0,
+      compressedBytes: 0,
+      sha256: '',
+      error: `Refusing to store snapshot for view ${record.payload.viewId} under key ${workspaceKey}.`,
+    };
+  }
+
   const savedAt = new Date().toISOString();
   const { sha256, rawJson } = computeContentSha256(record.payload.columns, record.payload.rows);
   const rawBuf = Buffer.from(rawJson, 'utf8');
@@ -358,7 +418,7 @@ export async function saveDurableSnapshotAsync(
 
   // Update secondary local cache (Node disk or /tmp) unless explicitly disabled (e.g., isolated tests)
   if (!options?.skipLocalCache) {
-    saveDurableSnapshot(record);
+    saveDurableSnapshot(record, workspaceKey);
   }
 
   const fullRecord: PersistedSnapshotRecord = {
@@ -575,7 +635,8 @@ export async function loadDurableSnapshotAsync(
     cached &&
     !options?.forceRefresh &&
     now - cached.lastMetaCheckedAtMs < META_RECHECK_INTERVAL_MS &&
-    isValidSnapshotPayload(cached.record.payload)
+    isValidSnapshotPayload(cached.record.payload) &&
+    matchesWorkspaceKey(cached.record.payload, workspaceKey)
   ) {
     return {
       record: cached.record,
@@ -694,6 +755,10 @@ export async function loadDurableSnapshotAsync(
             rateLimitNote: meta.rateLimitNote,
           };
 
+          if (!matchesWorkspaceKey(payload, workspaceKey)) {
+            throw new Error(`Snapshot view mismatch for key ${workspaceKey} (got view ${payload.viewId}).`);
+          }
+
           const record: PersistedSnapshotRecord = {
             version: 1,
             payload,
@@ -710,7 +775,7 @@ export async function loadDurableSnapshotAsync(
             meta,
           });
           if (!options?.skipLocalFallback) {
-            saveDurableSnapshot(record);
+            saveDurableSnapshot(record, workspaceKey);
           }
 
           return {
@@ -729,7 +794,11 @@ export async function loadDurableSnapshotAsync(
     }
   }
 
-  if (cached && isValidSnapshotPayload(cached.record.payload)) {
+  if (
+    cached &&
+    isValidSnapshotPayload(cached.record.payload) &&
+    matchesWorkspaceKey(cached.record.payload, workspaceKey)
+  ) {
     return {
       record: cached.record,
       source: 'memory',
@@ -742,8 +811,12 @@ export async function loadDurableSnapshotAsync(
   }
 
   if (!options?.skipLocalFallback) {
-    const local = loadDurableSnapshot();
-    if (local && isValidSnapshotPayload(local.payload)) {
+    const local = loadDurableSnapshot(workspaceKey);
+    if (
+      local &&
+      isValidSnapshotPayload(local.payload) &&
+      matchesWorkspaceKey(local.payload, workspaceKey)
+    ) {
       snapshotCache.set(workspaceKey, {
         record: local,
         snapshotId: null,
@@ -881,6 +954,10 @@ function normalizeSyncState(raw: Record<string, unknown>): DistributedSyncState 
     consecutiveFailures:
       typeof raw['consecutiveFailures'] === 'number' ? raw['consecutiveFailures'] : 0,
     retryScheduled: Boolean(raw['retryScheduled']),
+    lastScheduledSlotKey:
+      typeof raw['lastScheduledSlotKey'] === 'string' ? raw['lastScheduledSlotKey'] : null,
+    lastScheduledSlotAt:
+      typeof raw['lastScheduledSlotAt'] === 'string' ? raw['lastScheduledSlotAt'] : null,
   };
 }
 
@@ -913,11 +990,23 @@ export async function acquireDistributedSyncLock(
     trigger: string;
     jobId?: string | null;
     ttlMs?: number;
+    slotKey?: string | null;
   },
-): Promise<{ acquired: boolean; activeLock: SyncLockRecord | null }> {
+): Promise<{
+  acquired: boolean;
+  reason?: 'lock-active' | 'slot-already-executed' | 'pending-job-exists';
+  activeLock: SyncLockRecord | null;
+  pendingJobId?: string | null;
+  lastScheduledSlotKey?: string | null;
+}> {
+  const PENDING_JOB_MAX_AGE_MS = 2 * 60 * 60 * 1000;
   const db = tryGetFirestore();
   if (!db) {
-    return acquireSyncLock(params);
+    const local = acquireSyncLock(params);
+    return {
+      ...local,
+      reason: local.acquired ? undefined : 'lock-active',
+    };
   }
 
   const now = Date.now();
@@ -936,7 +1025,8 @@ export async function acquireDistributedSyncLock(
         existing.lockExpiresAtMs > now
       ) {
         return {
-          acquired: false,
+          acquired: false as const,
+          reason: 'lock-active' as const,
           activeLock: {
             owner: existing.lockOwner,
             trigger: existing.lockTrigger || 'unknown',
@@ -944,27 +1034,63 @@ export async function acquireDistributedSyncLock(
             acquiredAt: existing.activeJobStartedAt || new Date(now).toISOString(),
             expiresAtMs: existing.lockExpiresAtMs,
           },
+          pendingJobId: existing.activeJobId,
+          lastScheduledSlotKey: existing.lastScheduledSlotKey,
+        };
+      }
+
+      // Check if an earlier uncompleted Zoho Bulk Export job is still pending so callers resume it
+      // instead of creating a duplicate export job or wiping out activeJobId.
+      if (
+        !params.jobId &&
+        existing?.activeJobId &&
+        existing.activeJobId !== existing.lastCompletedJobId &&
+        /^\d{4,32}$/.test(existing.activeJobId)
+      ) {
+        const refIso = existing.activeJobUpdatedAt ?? existing.activeJobStartedAt ?? null;
+        const refMs = refIso ? Date.parse(refIso) : NaN;
+        const isRecent = Number.isFinite(refMs) && now - refMs <= PENDING_JOB_MAX_AGE_MS;
+        if (isRecent) {
+          return {
+            acquired: false as const,
+            reason: 'pending-job-exists' as const,
+            activeLock: null,
+            pendingJobId: existing.activeJobId,
+            lastScheduledSlotKey: existing.lastScheduledSlotKey,
+          };
+        }
+      }
+
+      // Enforce at most one scheduled export job per fixed daily slot across all instances
+      if (params.slotKey && existing?.lastScheduledSlotKey === params.slotKey) {
+        return {
+          acquired: false as const,
+          reason: 'slot-already-executed' as const,
+          activeLock: null,
+          pendingJobId: null,
+          lastScheduledSlotKey: existing.lastScheduledSlotKey,
         };
       }
 
       const startedIso = new Date(now).toISOString();
-      tx.set(
-        ref,
-        {
-          lockOwner: params.owner,
-          lockTrigger: params.trigger,
-          lockExpiresAtMs: now + ttlMs,
-          activeJobId: params.jobId ?? null,
-          activeJobStatus: 'CREATING EXPORT JOB',
-          activeJobStartedAt: startedIso,
-          activeJobUpdatedAt: startedIso,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
+      const txPatch: Record<string, unknown> = {
+        lockOwner: params.owner,
+        lockTrigger: params.trigger,
+        lockExpiresAtMs: now + ttlMs,
+        activeJobId: params.jobId ?? null,
+        activeJobStatus: params.jobId ? 'RESUMING EXPORT JOB' : 'CREATING EXPORT JOB',
+        activeJobStartedAt: params.jobId && existing?.activeJobStartedAt ? existing.activeJobStartedAt : startedIso,
+        activeJobUpdatedAt: startedIso,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (params.slotKey) {
+        txPatch['lastScheduledSlotKey'] = params.slotKey;
+        txPatch['lastScheduledSlotAt'] = startedIso;
+      }
+      tx.set(ref, txPatch, { merge: true });
 
       return {
-        acquired: true,
+        acquired: true as const,
         activeLock: {
           owner: params.owner,
           trigger: params.trigger,
@@ -972,6 +1098,8 @@ export async function acquireDistributedSyncLock(
           acquiredAt: startedIso,
           expiresAtMs: now + ttlMs,
         },
+        pendingJobId: params.jobId ?? null,
+        lastScheduledSlotKey: params.slotKey ?? existing?.lastScheduledSlotKey ?? null,
       };
     });
 
@@ -981,7 +1109,11 @@ export async function acquireDistributedSyncLock(
     syncStateCache.delete(workspaceKey);
     return outcome;
   } catch {
-    return acquireSyncLock(params);
+    const local = acquireSyncLock(params);
+    return {
+      ...local,
+      reason: local.acquired ? undefined : 'lock-active',
+    };
   }
 }
 

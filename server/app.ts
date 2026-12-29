@@ -505,7 +505,7 @@ export function createApp(): express.Express {
   const resolveActiveWorkspaceIds = (explicitWorkspaceId?: string) => {
     const { config } = resolveZohoConfig();
     const zohoWorkspaceId = config.workspaceId || '1700113000001852001';
-    const zohoViewId = config.viewId || '1700113000087725444';
+    const zohoViewId = config.viewId || '1700113000088101002';
     const workspaceId =
       explicitWorkspaceId && explicitWorkspaceId.trim()
         ? explicitWorkspaceId.trim()

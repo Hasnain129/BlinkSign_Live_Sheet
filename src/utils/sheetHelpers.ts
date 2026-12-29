@@ -19,18 +19,30 @@ export function formatCellDisplay(value: CellValue): string {
   return String(value);
 }
 
-export function formatSyncTimestamp(isoString: string | null): string {
+export function formatSyncTimestamp(isoString: string | null, timeZone?: string): string {
   if (!isoString) return 'Never';
   const date = new Date(isoString);
   if (Number.isNaN(date.getTime())) return isoString;
-  return new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(date);
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      ...(timeZone ? { timeZone } : {}),
+    }).format(date);
+  } catch {
+    return new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).format(date);
+  }
 }
 
 export function compareCellValues(

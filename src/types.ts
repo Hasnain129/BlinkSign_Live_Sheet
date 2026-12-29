@@ -84,10 +84,16 @@ export interface SanitizedApiLogEntry {
 
 export interface SchedulerStatus {
   autoRefreshEnabled: boolean;
+  scheduleMode?: 'twice-daily';
+  scheduleLabel?: string;
+  scheduleTimesLabel?: string;
+  timeZone?: string;
+  dailySlots?: string[];
   refreshIntervalMs: number;
   retryIntervalMs: number;
   lastSuccessfulSyncAt: string | null;
   nextScheduledSyncAt: string | null;
+  lastScheduledSlotKey?: string | null;
   retryScheduled: boolean;
   consecutiveFailures: number;
   externalSchedulerConfigured: boolean;

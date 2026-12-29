@@ -25,7 +25,7 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Zoho Live Sheet server running on http://0.0.0.0:${port}`);
-    // Restore persisted snapshot and arm the 90-minute server-side scheduler
+    // Restore persisted snapshot and arm the fixed twice-daily scheduler (09:00 AM & 03:00 PM)
     startServerScheduler();
   });
 }

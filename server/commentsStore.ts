@@ -76,7 +76,7 @@ let cachedProjectId: string | null = null;
 
 export function getAnnotationWorkspaceId(zohoWorkspaceId: string, zohoViewId: string): string {
   const safeWs = (zohoWorkspaceId || '1700113000001852001').replace(/[^0-9]/g, '');
-  const safeView = (zohoViewId || '1700113000087725444').replace(/[^0-9]/g, '');
+  const safeView = (zohoViewId || '1700113000088101002').replace(/[^0-9]/g, '');
   return `zoho_${safeWs}_${safeView}`.slice(0, 128);
 }
 

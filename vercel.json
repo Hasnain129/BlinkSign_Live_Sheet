@@ -12,6 +12,7 @@
       "maxDuration": 60
     }
   },
+  "crons": [],
   "rewrites": [
     {
       "source": "/api/auth/:path*",

@@ -85,10 +85,10 @@ export const ZOHO_DATA_CENTERS: Record<ZohoDataCenterCode, ZohoDataCenterConfig>
 
 export const DEFAULT_ORG_ID = '666337204';
 export const DEFAULT_WORKSPACE_ID = '1700113000001852001';
-export const DEFAULT_VIEW_ID = '1700113000087725444';
+export const DEFAULT_VIEW_ID = '1700113000088101002';
 export const DEFAULT_DATA_CENTER: ZohoDataCenterCode = 'com';
-export const AUTO_SYNC_INTERVAL_MS = 90 * 60 * 1000; // 90 minutes (1 hour 30 minutes)
-export const RETRY_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes retry after failure
+export const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // Legacy fallback interval (primary schedule is fixed 09:00 AM & 03:00 PM)
+export const RETRY_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes minimum delay guard
 
 export type CellValue = string | number | boolean | null;
 export type ColumnDataType = 'text' | 'number' | 'date' | 'boolean';
@@ -158,10 +158,16 @@ export interface SanitizedApiLogEntry {
 
 export interface SchedulerStatus {
   autoRefreshEnabled: boolean;
+  scheduleMode: 'twice-daily';
+  scheduleLabel: string;
+  scheduleTimesLabel: string;
+  timeZone: string;
+  dailySlots: string[];
   refreshIntervalMs: number;
   retryIntervalMs: number;
   lastSuccessfulSyncAt: string | null;
   nextScheduledSyncAt: string | null;
+  lastScheduledSlotKey: string | null;
   retryScheduled: boolean;
   consecutiveFailures: number;
   externalSchedulerConfigured: boolean;

@@ -15,6 +15,14 @@ import {
   updateDistributedSyncState,
 } from './durableStore.ts';
 import {
+  DAILY_SYNC_SLOTS,
+  SCHEDULE_LABEL,
+  SCHEDULE_TIMES_LABEL,
+  getConfiguredSyncTimezone,
+  getNextScheduledSyncAt,
+  getSlotKeyForDate,
+} from './schedule.ts';
+import {
   AUTO_SYNC_INTERVAL_MS,
   DEFAULT_DATA_CENTER,
   DEFAULT_ORG_ID,
@@ -80,6 +88,7 @@ interface InternalSchedulerState {
   retryIntervalMs: number;
   lastSuccessfulSyncAt: string | null;
   nextScheduledSyncAt: string | null;
+  lastScheduledSlotKey: string | null;
   retryScheduled: boolean;
   consecutiveFailures: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -139,6 +148,7 @@ globalZohoStore.__zlsScheduler ??= {
   retryIntervalMs: RETRY_SYNC_INTERVAL_MS,
   lastSuccessfulSyncAt: null,
   nextScheduledSyncAt: null,
+  lastScheduledSlotKey: null,
   retryScheduled: false,
   consecutiveFailures: 0,
   timer: null,
@@ -451,16 +461,27 @@ export function updateRuntimeConfig(
   globalZohoStore.__zlsCachedToken = null;
   globalZohoStore.__zlsRefreshPromise = null;
   globalZohoStore.__zlsRefreshPromiseFingerprint = null;
+  // Clear cached payload & schema if the target Workspace/View changed so old sheet data never leaks
+  const nextResolved = resolveZohoConfig().config;
+  if (
+    globalZohoStore.__zlsLastPayload &&
+    !payloadMatchesConfig(globalZohoStore.__zlsLastPayload, nextResolved)
+  ) {
+    globalZohoStore.__zlsLastPayload = null;
+    globalZohoStore.__zlsLastSchema = null;
+    globalZohoStore.__zlsScheduler!.lastSuccessfulSyncAt = null;
+    globalZohoStore.__zlsActiveJob!.completedSyncedAt = null;
+  }
   addApiLog({
     level: 'info',
     step: 'system',
     message: `Updated server-side Zoho connection settings (Org ${next.orgId || DEFAULT_ORG_ID}, View ${next.viewId || DEFAULT_VIEW_ID}, DC ${next.dataCenter || DEFAULT_DATA_CENTER}).`,
   });
 
-  // If credentials are now complete, ensure the 90-minute scheduler is armed
+  // If credentials are now complete, ensure the fixed twice-daily scheduler is armed
   const status = getPublicConfigStatus();
   if (status.configured && !globalZohoStore.__zlsScheduler?.nextScheduledSyncAt) {
-    scheduleNextSync(AUTO_SYNC_INTERVAL_MS, false);
+    scheduleNextFixedSlot();
   }
   return status;
 }
@@ -481,17 +502,34 @@ export function clearRuntimeOverrides(): ZohoPublicConfigStatus {
   return getPublicConfigStatus();
 }
 
+function payloadMatchesConfig(
+  payload: SheetDataPayload,
+  cfg: Pick<ZohoRuntimeConfig, 'workspaceId' | 'viewId'>,
+): boolean {
+  return payload.workspaceId === cfg.workspaceId && payload.viewId === cfg.viewId;
+}
+
 function getActiveWorkspaceKey(cfg?: Pick<ZohoRuntimeConfig, 'workspaceId' | 'viewId'>): string {
   const resolved = cfg ?? resolveZohoConfig().config;
   return getZohoSnapshotKey(resolved.workspaceId, resolved.viewId);
 }
 
 export function getLastCachedPayload(): SheetDataPayload | null {
-  if (globalZohoStore.__zlsLastPayload && isValidSnapshotPayload(globalZohoStore.__zlsLastPayload)) {
+  const resolved = resolveZohoConfig().config;
+  if (
+    globalZohoStore.__zlsLastPayload &&
+    isValidSnapshotPayload(globalZohoStore.__zlsLastPayload) &&
+    payloadMatchesConfig(globalZohoStore.__zlsLastPayload, resolved)
+  ) {
     return globalZohoStore.__zlsLastPayload;
   }
-  const persisted = loadDurableSnapshot();
-  if (persisted && isValidSnapshotPayload(persisted.payload)) {
+  const workspaceKey = getActiveWorkspaceKey(resolved);
+  const persisted = loadDurableSnapshot(workspaceKey);
+  if (
+    persisted &&
+    isValidSnapshotPayload(persisted.payload) &&
+    payloadMatchesConfig(persisted.payload, resolved)
+  ) {
     globalZohoStore.__zlsLastPayload = persisted.payload;
     globalZohoStore.__zlsLastSchema = persisted.lastSchema;
     globalZohoStore.__zlsScheduler!.lastSuccessfulSyncAt = persisted.payload.syncedAt;
@@ -506,15 +544,21 @@ export function getLastCachedPayload(): SheetDataPayload | null {
 /**
  * Hydrates the latest validated snapshot from durable Firestore storage (`blinksign-live-sheet`)
  * so cold-started Vercel serverless instances immediately serve the complete dataset.
+ * Strictly isolated by active Workspace ID + View ID.
  */
 export async function getLastCachedPayloadAsync(options?: {
   forceRefresh?: boolean;
 }): Promise<SheetDataPayload | null> {
-  const workspaceKey = getActiveWorkspaceKey();
+  const resolved = resolveZohoConfig().config;
+  const workspaceKey = getActiveWorkspaceKey(resolved);
   const hydrated = await loadDurableSnapshotAsync(workspaceKey, {
     forceRefresh: options?.forceRefresh,
   });
-  if (hydrated.record && isValidSnapshotPayload(hydrated.record.payload)) {
+  if (
+    hydrated.record &&
+    isValidSnapshotPayload(hydrated.record.payload) &&
+    payloadMatchesConfig(hydrated.record.payload, resolved)
+  ) {
     globalZohoStore.__zlsLastPayload = hydrated.record.payload;
     globalZohoStore.__zlsLastSchema = hydrated.record.lastSchema;
     const sched = globalZohoStore.__zlsScheduler!;
@@ -543,17 +587,44 @@ export async function getLastCachedPayloadAsync(options?: {
     }
     return hydrated.record.payload;
   }
+  if (
+    globalZohoStore.__zlsLastPayload &&
+    !payloadMatchesConfig(globalZohoStore.__zlsLastPayload, resolved)
+  ) {
+    globalZohoStore.__zlsLastPayload = null;
+    globalZohoStore.__zlsLastSchema = null;
+    globalZohoStore.__zlsScheduler!.lastSuccessfulSyncAt = null;
+    globalZohoStore.__zlsActiveJob!.completedSyncedAt = null;
+  }
   return null;
+}
+
+function resolveEffectiveNextSyncIso(storedIso: string | null): string {
+  const nowMs = Date.now();
+  if (storedIso) {
+    const parsed = Date.parse(storedIso);
+    if (Number.isFinite(parsed) && parsed > nowMs + 1000) {
+      return storedIso;
+    }
+  }
+  return getNextScheduledSyncAt(nowMs).iso;
 }
 
 function getSchedulerStatus(): BulkJobSnapshot['scheduler'] {
   const sched = globalZohoStore.__zlsScheduler!;
+  const timeZone = getConfiguredSyncTimezone();
   return {
     autoRefreshEnabled: sched.autoRefreshEnabled,
+    scheduleMode: 'twice-daily',
+    scheduleLabel: SCHEDULE_LABEL,
+    scheduleTimesLabel: SCHEDULE_TIMES_LABEL,
+    timeZone,
+    dailySlots: DAILY_SYNC_SLOTS.map((s) => s.displayTime),
     refreshIntervalMs: sched.refreshIntervalMs,
     retryIntervalMs: sched.retryIntervalMs,
     lastSuccessfulSyncAt: sched.lastSuccessfulSyncAt,
-    nextScheduledSyncAt: sched.nextScheduledSyncAt,
+    nextScheduledSyncAt: resolveEffectiveNextSyncIso(sched.nextScheduledSyncAt),
+    lastScheduledSlotKey: sched.lastScheduledSlotKey,
     retryScheduled: sched.retryScheduled,
     consecutiveFailures: sched.consecutiveFailures,
     externalSchedulerConfigured: Boolean((process.env['CRON_SECRET'] ?? '').trim().length > 0),
@@ -618,17 +689,20 @@ export async function getBulkJobSnapshotAsync(): Promise<BulkJobSnapshot> {
     meta?.syncedAt ??
     distState?.lastCompletedSyncedAt ??
     null;
-  const effectiveNextSync =
-    sched.nextScheduledSyncAt ??
-    meta?.nextScheduledSyncAt ??
-    distState?.nextScheduledSyncAt ??
-    null;
+  const timeZone = getConfiguredSyncTimezone();
+  const effectiveNextSync = resolveEffectiveNextSyncIso(
+    sched.nextScheduledSyncAt ?? meta?.nextScheduledSyncAt ?? distState?.nextScheduledSyncAt ?? null,
+  );
+  const effectiveSlotKey = sched.lastScheduledSlotKey ?? distState?.lastScheduledSlotKey ?? null;
 
   if (effectiveLastSync && !sched.lastSuccessfulSyncAt) {
     sched.lastSuccessfulSyncAt = effectiveLastSync;
   }
-  if (effectiveNextSync && !sched.nextScheduledSyncAt) {
+  if (effectiveNextSync) {
     sched.nextScheduledSyncAt = effectiveNextSync;
+  }
+  if (effectiveSlotKey && !sched.lastScheduledSlotKey) {
+    sched.lastScheduledSlotKey = effectiveSlotKey;
   }
 
   const running = Boolean(job.running || distLockActive);
@@ -664,10 +738,16 @@ export async function getBulkJobSnapshotAsync(): Promise<BulkJobSnapshot> {
     serverlessMode: isServerlessMode(),
     scheduler: {
       autoRefreshEnabled: sched.autoRefreshEnabled,
+      scheduleMode: 'twice-daily',
+      scheduleLabel: SCHEDULE_LABEL,
+      scheduleTimesLabel: SCHEDULE_TIMES_LABEL,
+      timeZone,
+      dailySlots: DAILY_SYNC_SLOTS.map((s) => s.displayTime),
       refreshIntervalMs: sched.refreshIntervalMs,
       retryIntervalMs: sched.retryIntervalMs,
       lastSuccessfulSyncAt: effectiveLastSync,
       nextScheduledSyncAt: effectiveNextSync,
+      lastScheduledSlotKey: effectiveSlotKey,
       retryScheduled: Boolean(sched.retryScheduled || distState?.retryScheduled || meta?.retryScheduled),
       consecutiveFailures: Math.max(
         sched.consecutiveFailures,
@@ -688,19 +768,19 @@ function clearSchedulerTimer(): void {
   }
 }
 
-function scheduleNextSync(delayMs: number, isRetry: boolean): void {
+function scheduleNextFixedSlot(nowMs: number = Date.now(), isAfterFailure = false): void {
   const sched = globalZohoStore.__zlsScheduler!;
   clearSchedulerTimer();
-  const safeDelay = Math.max(RETRY_SYNC_INTERVAL_MS, delayMs);
-  const nextAt = new Date(Date.now() + safeDelay).toISOString();
-  sched.nextScheduledSyncAt = nextAt;
-  sched.retryScheduled = isRetry;
+  const nextSlot = getNextScheduledSyncAt(nowMs);
+  sched.nextScheduledSyncAt = nextSlot.iso;
+  sched.retryScheduled = false;
 
   // On Vercel serverless, background timers cannot outlive the HTTP response.
-  // External cron calls /api/cron/sync every 90 minutes instead.
+  // Two daily cron triggers (04:00 UTC and 10:00 UTC) invoke /api/cron/sync instead.
   if (!isServerlessMode()) {
+    const safeDelay = Math.max(1000, Math.min(nextSlot.delayMs, 2_147_000_000));
     sched.timer = setTimeout(() => {
-      void runScheduledSync(isRetry ? 'retry' : 'scheduled');
+      void runScheduledSync(nextSlot.slotId);
     }, safeDelay);
 
     // Do not prevent graceful process shutdown
@@ -710,58 +790,64 @@ function scheduleNextSync(delayMs: number, isRetry: boolean): void {
   }
 
   addApiLog({
-    level: isRetry ? 'warn' : 'info',
+    level: isAfterFailure ? 'warn' : 'info',
     step: 'scheduler',
     message: isServerlessMode()
-      ? isRetry
-        ? `Serverless retry window noted (${Math.round(safeDelay / 60000)} min). External cron will trigger next sync.`
-        : `Next 90-minute sync target updated to ${nextAt} (triggered by /api/cron/sync).`
-      : isRetry
-        ? `Scheduled automatic retry in ${Math.round(safeDelay / 60000)} minutes (${nextAt}).`
-        : `Next automatic 90-minute sync scheduled for ${nextAt}.`,
+      ? `Next scheduled sync (${SCHEDULE_LABEL}): ${nextSlot.displayTime} ${nextSlot.timeZone} (${nextSlot.iso}, slot ${nextSlot.slotKey}).`
+      : isAfterFailure
+        ? `Previous snapshot retained after failure. Next scheduled sync armed for ${nextSlot.displayTime} ${nextSlot.timeZone} (${nextSlot.iso}).`
+        : `Next fixed daily sync armed for ${nextSlot.displayTime} ${nextSlot.timeZone} (${nextSlot.iso}, slot ${nextSlot.slotKey}).`,
   });
 
   // Persist schedule alongside last valid dataset (never writes credentials)
   if (globalZohoStore.__zlsLastPayload) {
-    saveDurableSnapshot({
-      payload: globalZohoStore.__zlsLastPayload,
-      lastSchema:
-        globalZohoStore.__zlsLastSchema ?? globalZohoStore.__zlsLastPayload.columns.map((c) => c.name),
-      nextScheduledSyncAt: sched.nextScheduledSyncAt,
-    });
+    saveDurableSnapshot(
+      {
+        payload: globalZohoStore.__zlsLastPayload,
+        lastSchema:
+          globalZohoStore.__zlsLastSchema ?? globalZohoStore.__zlsLastPayload.columns.map((c) => c.name),
+        nextScheduledSyncAt: sched.nextScheduledSyncAt,
+      },
+      getActiveWorkspaceKey(globalZohoStore.__zlsLastPayload),
+    );
   }
 }
 
-async function runScheduledSync(trigger: 'scheduled' | 'retry'): Promise<void> {
+async function runScheduledSync(slotId: string): Promise<void> {
   const status = getPublicConfigStatus();
   if (!status.configured) {
-    // Re-check in 90 minutes without creating noisy error logs while unconfigured
-    scheduleNextSync(AUTO_SYNC_INTERVAL_MS, false);
+    scheduleNextFixedSlot();
     return;
   }
   try {
-    await startBulkExportJob(trigger);
+    await startBulkExportJob('scheduled', { slot: slotId });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Scheduled sync could not start.';
     addApiLog({
       level: 'error',
       step: 'scheduler',
-      message: `${trigger === 'retry' ? 'Retry' : 'Scheduled'} sync failed: ${msg}`,
+      message: `Scheduled sync (slot ${slotId}) failed: ${msg}`,
     });
+  } finally {
+    // Always re-arm for the next fixed daily slot so strictly 2 scheduled syncs run per day
+    scheduleNextFixedSlot(Date.now() + 2000);
   }
 }
 
 /**
- * Restores the last persisted snapshot from disk and arms the 90-minute server-side scheduler.
- * Runs independently of browser tabs.
+ * Restores the last persisted snapshot and arms the fixed twice-daily scheduler
+ * (09:00 AM and 03:00 PM in SYNC_TIMEZONE, default Asia/Karachi).
+ * Never triggers unscheduled Bulk Export jobs on server boot or restart.
  */
 export function startServerScheduler(): void {
   const sched = globalZohoStore.__zlsScheduler!;
   if (sched.initialized) return;
   sched.initialized = true;
 
-  const persisted = loadDurableSnapshot();
-  if (persisted) {
+  const resolvedBootCfg = resolveZohoConfig().config;
+  const bootWorkspaceKey = getActiveWorkspaceKey(resolvedBootCfg);
+  const persisted = loadDurableSnapshot(bootWorkspaceKey);
+  if (persisted && payloadMatchesConfig(persisted.payload, resolvedBootCfg)) {
     globalZohoStore.__zlsLastPayload = persisted.payload;
     globalZohoStore.__zlsLastSchema = persisted.lastSchema;
     globalZohoStore.__zlsActiveJob!.completedSyncedAt = persisted.payload.syncedAt;
@@ -769,54 +855,34 @@ export function startServerScheduler(): void {
     addApiLog({
       level: 'info',
       step: 'scheduler',
-      message: `Restored persisted snapshot (${persisted.payload.rowCount.toLocaleString()} rows × ${persisted.payload.columnCount} columns) from ${persisted.payload.syncedAt}.`,
+      message: `Restored persisted snapshot (${persisted.payload.rowCount.toLocaleString()} rows × ${persisted.payload.columnCount} columns) for view ${persisted.payload.viewId} from ${persisted.payload.syncedAt}.`,
     });
   }
 
   const cfgStatus = getPublicConfigStatus();
   if (!cfgStatus.configured) {
-    sched.nextScheduledSyncAt = new Date(Date.now() + AUTO_SYNC_INTERVAL_MS).toISOString();
+    const nextSlot = getNextScheduledSyncAt();
+    sched.nextScheduledSyncAt = nextSlot.iso;
     addApiLog({
       level: 'info',
       step: 'scheduler',
-      message: 'Server scheduler armed (90-minute interval). Waiting for Zoho OAuth credentials to begin syncing.',
+      message: `Server scheduler armed (${SCHEDULE_LABEL}: ${SCHEDULE_TIMES_LABEL} ${nextSlot.timeZone}). Waiting for Zoho OAuth credentials.`,
     });
     return;
   }
 
-  // Respect persisted nextScheduledSyncAt if still in the future; otherwise run soon
-  if (persisted?.nextScheduledSyncAt) {
-    const remainingMs = Date.parse(persisted.nextScheduledSyncAt) - Date.now();
-    if (Number.isFinite(remainingMs) && remainingMs > 30_000) {
-      scheduleNextSync(Math.min(remainingMs, AUTO_SYNC_INTERVAL_MS), false);
-      return;
-    }
-  }
+  // Always arm strictly for the next fixed daily slot (09:00 AM or 03:00 PM) without running an extra boot export
+  scheduleNextFixedSlot();
 
-  // Hydrate from Firestore asynchronously before kicking off a boot sync so we never duplicate an existing fresh snapshot
+  // Quietly hydrate from Firestore in the background if local cache was empty or stale
   void (async () => {
     const hydrated = await getLastCachedPayloadAsync().catch(() => null);
-    if (hydrated) {
+    if (hydrated && !persisted) {
       addApiLog({
         level: 'info',
         step: 'scheduler',
         message: `Restored durable Firestore snapshot (${hydrated.rowCount.toLocaleString()} rows × ${hydrated.columnCount} columns) from ${hydrated.syncedAt}.`,
       });
-      const nextIso = globalZohoStore.__zlsScheduler?.nextScheduledSyncAt;
-      if (nextIso) {
-        const remainingMs = Date.parse(nextIso) - Date.now();
-        if (Number.isFinite(remainingMs) && remainingMs > 30_000) {
-          scheduleNextSync(Math.min(remainingMs, AUTO_SYNC_INTERVAL_MS), false);
-          return;
-        }
-      }
-    }
-    sched.nextScheduledSyncAt = new Date(Date.now() + 5_000).toISOString();
-    sched.timer = setTimeout(() => {
-      void runScheduledSync('scheduled');
-    }, 5_000);
-    if (typeof sched.timer === 'object' && 'unref' in sched.timer) {
-      sched.timer.unref();
     }
   })();
 }
@@ -1489,14 +1555,14 @@ function failJob(
   job.error = errorMessage;
   job.updatedAt = new Date().toISOString();
 
-  // Retain last successfully fetched dataset untouched and schedule automatic retry after 5 minutes
+  // Retain last successfully fetched dataset untouched and schedule the next fixed daily slot
   const sched = globalZohoStore.__zlsScheduler!;
   sched.consecutiveFailures += 1;
-  scheduleNextSync(RETRY_SYNC_INTERVAL_MS, true);
+  scheduleNextFixedSlot(Date.now(), true);
 
   void recordSnapshotScheduleAsync(getActiveWorkspaceKey(), {
     nextScheduledSyncAt: sched.nextScheduledSyncAt,
-    retryScheduled: true,
+    retryScheduled: false,
     consecutiveFailures: sched.consecutiveFailures,
     lastSyncError: errorMessage,
     lastSyncFailedAt: job.updatedAt,
@@ -1789,7 +1855,7 @@ async function finalizeSheetPayload(params: {
     sched.lastSuccessfulSyncAt = payload.syncedAt;
     sched.consecutiveFailures = 0;
     sched.retryScheduled = false;
-    scheduleNextSync(AUTO_SYNC_INTERVAL_MS, false);
+    scheduleNextFixedSlot(Date.now() + 2000, false);
 
     // Must await Firestore commit BEFORE returning HTTP response so Vercel never drops the write
     const workspaceKey = getActiveWorkspaceKey(params.cfg);
@@ -1938,7 +2004,10 @@ async function executePollTick(
  * Starts a Bulk Export API job as the primary workflow.
  * Prevents overlapping export jobs across manual, login, scheduled, retry, and cron triggers.
  */
-export async function startBulkExportJob(trigger: SyncTrigger = 'manual'): Promise<BulkJobSnapshot> {
+export async function startBulkExportJob(
+  trigger: SyncTrigger = 'manual',
+  options?: { slot?: string },
+): Promise<BulkJobSnapshot> {
   const job = globalZohoStore.__zlsActiveJob!;
   const cfg = assertCompleteConfig();
   const workspaceKey = getActiveWorkspaceKey(cfg);
@@ -1974,17 +2043,34 @@ export async function startBulkExportJob(trigger: SyncTrigger = 'manual'): Promi
     return getBulkJobSnapshot(true);
   }
 
+  const slotKey =
+    trigger === 'scheduled' || trigger === 'external-cron'
+      ? getSlotKeyForDate(Date.now(), options?.slot)
+      : null;
+
   const startedAtMs = Date.now();
   const runToken = job.runToken + 1;
   const lockOwner = `job-${trigger}-${runToken}-${crypto.randomBytes(4).toString('hex')}`;
 
-  // Distributed transactional lock prevents duplicate jobs across concurrent users & Vercel instances
+  // Distributed transactional lock + per-slot deduplication prevents duplicate jobs across users & instances
   const lock = await acquireDistributedSyncLock(workspaceKey, {
     owner: lockOwner,
     trigger,
     ttlMs: 3 * 60 * 1000,
+    slotKey,
   });
   if (!lock.acquired) {
+    if (lock.reason === 'slot-already-executed') {
+      addApiLog({
+        level: 'info',
+        step: 'scheduler',
+        message: `Skipped duplicate ${trigger} sync because daily slot ${slotKey} has already executed.`,
+      });
+      return {
+        ...(await getBulkJobSnapshotAsync()),
+        reusedExistingJob: true,
+      };
+    }
     addApiLog({
       level: 'info',
       step: 'system',
@@ -1998,6 +2084,9 @@ export async function startBulkExportJob(trigger: SyncTrigger = 'manual'): Promi
       jobId: lock.activeLock?.jobId ?? job.jobId,
       reusedExistingJob: true,
     };
+  }
+  if (slotKey) {
+    globalZohoStore.__zlsScheduler!.lastScheduledSlotKey = slotKey;
   }
 
   clearJobPollTimer(job);
@@ -2179,6 +2268,8 @@ export async function pollBulkExportJobOnce(jobIdRaw: string): Promise<BulkJobSn
 export async function runBoundedCronSync(options?: {
   deadlineMs?: number;
   resumeJobId?: string;
+  slot?: string;
+  resumeOnly?: boolean;
 }): Promise<{
   ok: boolean;
   skipped?: boolean;
@@ -2186,6 +2277,8 @@ export async function runBoundedCronSync(options?: {
   jobId: string | null;
   jobCode: string | null;
   jobStatus: string | null;
+  slotKey?: string | null;
+  reusedExistingJob?: boolean;
   rowCount?: number;
   columnCount?: number;
   syncedAt?: string;
@@ -2193,32 +2286,101 @@ export async function runBoundedCronSync(options?: {
   message?: string;
 }> {
   const deadlineMs = options?.deadlineMs ?? Date.now() + 45_000;
-  const resumeJobId =
+  const explicitResumeJobId =
     options?.resumeJobId && /^\d{4,32}$/.test(options.resumeJobId.trim())
       ? options.resumeJobId.trim()
       : null;
 
   const cfgForKey = assertCompleteConfig();
   const workspaceKey = getActiveWorkspaceKey(cfgForKey);
+
+  // Resume-only mode polls an already-created activeJobId stored in Firestore without ever creating a new job
+  let resumeJobId = explicitResumeJobId;
+  let reusedExistingJob = Boolean(explicitResumeJobId);
+  if (!resumeJobId && options?.resumeOnly) {
+    const distState = await loadDistributedSyncState(workspaceKey, { forceRefresh: true });
+    if (
+      distState?.activeJobId &&
+      distState.activeJobId !== distState.lastCompletedJobId &&
+      /^\d{4,32}$/.test(distState.activeJobId)
+    ) {
+      resumeJobId = distState.activeJobId;
+      reusedExistingJob = true;
+    } else {
+      return {
+        ok: true,
+        skipped: true,
+        phase: 'idle',
+        jobId: null,
+        jobCode: null,
+        jobStatus: 'NO PENDING JOB',
+        nextScheduledSyncAt: resolveEffectiveNextSyncIso(
+          globalZohoStore.__zlsScheduler?.nextScheduledSyncAt ?? distState?.nextScheduledSyncAt ?? null,
+        ),
+        message: 'No in-progress Zoho export job to resume.',
+      };
+    }
+  }
+
+  let slotKey = !resumeJobId ? getSlotKeyForDate(Date.now(), options?.slot) : null;
   const lockOwner = `cron-${crypto.randomBytes(6).toString('hex')}`;
-  const lock = await acquireDistributedSyncLock(workspaceKey, {
+  const BOUNDED_LOCK_TTL_MS = 2 * 60 * 1000;
+  let lock = await acquireDistributedSyncLock(workspaceKey, {
     owner: lockOwner,
     trigger: 'external-cron',
     jobId: resumeJobId,
-    ttlMs: 10 * 60 * 1000,
+    ttlMs: BOUNDED_LOCK_TTL_MS,
+    slotKey,
   });
 
-  if (!lock.acquired && !resumeJobId) {
+  // If another recent uncompleted export job exists in Firestore, seamlessly resume it
+  // instead of creating a duplicate Bulk Export job.
+  if (!lock.acquired && lock.reason === 'pending-job-exists' && lock.pendingJobId) {
+    resumeJobId = lock.pendingJobId;
+    reusedExistingJob = true;
+    slotKey = null;
+    lock = await acquireDistributedSyncLock(workspaceKey, {
+      owner: lockOwner,
+      trigger: 'external-cron',
+      jobId: resumeJobId,
+      ttlMs: BOUNDED_LOCK_TTL_MS,
+      slotKey: null,
+    });
+  }
+
+  if (!lock.acquired) {
+    if (lock.reason === 'slot-already-executed') {
+      return {
+        ok: true,
+        skipped: true,
+        phase: 'completed',
+        jobId: null,
+        jobCode: null,
+        jobStatus: 'SLOT ALREADY EXECUTED',
+        slotKey,
+        nextScheduledSyncAt: resolveEffectiveNextSyncIso(
+          globalZohoStore.__zlsScheduler?.nextScheduledSyncAt ?? null,
+        ),
+        message: `Skipped duplicate scheduled sync because daily slot ${slotKey} has already executed.`,
+      };
+    }
     return {
       ok: true,
       skipped: true,
       phase: 'polling',
-      jobId: lock.activeLock?.jobId ?? null,
+      jobId: lock.activeLock?.jobId ?? lock.pendingJobId ?? resumeJobId ?? null,
       jobCode: null,
       jobStatus: 'SYNC ALREADY IN PROGRESS',
-      nextScheduledSyncAt: globalZohoStore.__zlsScheduler?.nextScheduledSyncAt ?? null,
-      message: 'Skipped overlapping scheduled sync because another job is already running.',
+      slotKey,
+      reusedExistingJob: true,
+      nextScheduledSyncAt: resolveEffectiveNextSyncIso(
+        globalZohoStore.__zlsScheduler?.nextScheduledSyncAt ?? null,
+      ),
+      message: 'Another invocation is currently checking this Zoho export job; retry shortly to resume.',
     };
+  }
+  if (slotKey) {
+    globalZohoStore.__zlsScheduler!.lastScheduledSlotKey = slotKey;
   }
 
   const job = globalZohoStore.__zlsActiveJob!;
@@ -2227,6 +2389,7 @@ export async function runBoundedCronSync(options?: {
   let lastCode: string | null = null;
   let lastStatus: string | null = null;
   let rateLimitNote: string | null = null;
+  let definitiveFailure = false;
 
   try {
     const cfg = cfgForKey;
@@ -2265,6 +2428,8 @@ export async function runBoundedCronSync(options?: {
           jobId: null,
           jobCode: '1004',
           jobStatus: 'JOB COMPLETED',
+          slotKey,
+          reusedExistingJob: false,
           rowCount: payload.rowCount,
           columnCount: payload.columnCount,
           syncedAt: payload.syncedAt,
@@ -2292,14 +2457,18 @@ export async function runBoundedCronSync(options?: {
     job.updatedAt = new Date().toISOString();
 
     let firstCheck = true;
-    while (Date.now() < deadlineMs) {
+    do {
       if (!firstCheck) {
         const remaining = deadlineMs - Date.now();
         if (remaining < 1500) break;
         await sleep(Math.min(POLL_INTERVAL_MS, remaining));
       } else {
         firstCheck = false;
-        await sleep(Math.min(2000, Math.max(0, deadlineMs - Date.now())));
+        // Wait briefly only right after creating a brand-new job; check resumed jobs immediately
+        if (!reusedExistingJob) {
+          const initialDelay = Math.min(2000, Math.max(0, deadlineMs - Date.now()));
+          if (initialDelay > 0) await sleep(initialDelay);
+        }
       }
 
       const status = await checkExportJobStatus(cfg, activeJobId);
@@ -2341,6 +2510,8 @@ export async function runBoundedCronSync(options?: {
           jobId: activeJobId,
           jobCode: '1004',
           jobStatus: status.jobStatus,
+          slotKey,
+          reusedExistingJob,
           rowCount: payload.rowCount,
           columnCount: payload.columnCount,
           syncedAt: payload.syncedAt,
@@ -2349,27 +2520,27 @@ export async function runBoundedCronSync(options?: {
       }
 
       if (status.jobCode === '1003') {
+        definitiveFailure = true;
         const errMsg = `Zoho Analytics export job ${activeJobId} failed (jobCode 1003: ${status.jobStatus}).`;
         failJob(job, errMsg, '1003', status.jobStatus);
         await releaseDistributedSyncLock(workspaceKey, lockOwner, {
+          activeJobId: null,
+          activeJobCode: '1003',
+          activeJobStatus: status.jobStatus,
           lastSyncError: errMsg,
           lastSyncFailedAt: new Date().toISOString(),
         });
         throw new ZohoApiError(errMsg, { status: 500, zohoCode: '1003' });
       }
-    }
+    } while (Date.now() < deadlineMs);
 
-    // Execution deadline approached while Zoho is still exporting; keep lock alive for resume
-    await updateDistributedSyncState(workspaceKey, {
-      activeJobId,
-      activeJobCode: lastCode,
-      activeJobStatus: lastStatus,
-      activeJobUpdatedAt: new Date().toISOString(),
-    });
+    // Execution deadline approached while Zoho is still exporting; release lock but preserve activeJobId for resume
+    const updatedIso = new Date().toISOString();
     await releaseDistributedSyncLock(workspaceKey, lockOwner, {
       activeJobId,
       activeJobCode: lastCode,
       activeJobStatus: lastStatus,
+      activeJobUpdatedAt: updatedIso,
     });
     return {
       ok: true,
@@ -2377,15 +2548,34 @@ export async function runBoundedCronSync(options?: {
       jobId: activeJobId,
       jobCode: lastCode,
       jobStatus: lastStatus,
+      slotKey,
+      reusedExistingJob,
       nextScheduledSyncAt: globalZohoStore.__zlsScheduler?.nextScheduledSyncAt ?? null,
-      message: `Bulk export job ${activeJobId} is still processing on Zoho. Resume polling with ?jobId=${activeJobId}.`,
+      message: `Bulk export job ${activeJobId} is still processing on Zoho. Resume polling with ?mode=resume&jobId=${activeJobId}.`,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Scheduled sync failed.';
-    await releaseDistributedSyncLock(workspaceKey, lockOwner, {
-      lastSyncError: message,
-      lastSyncFailedAt: new Date().toISOString(),
-    });
+    // On transient errors (network/timeout/5xx) preserve activeJobId so the next retry resumes the exact same job.
+    // Only definitive failures (e.g. jobCode 1003) clear activeJobId.
+    if (!definitiveFailure) {
+      await releaseDistributedSyncLock(
+        workspaceKey,
+        lockOwner,
+        activeJobId
+          ? {
+              activeJobId,
+              activeJobCode: lastCode,
+              activeJobStatus: lastStatus,
+              activeJobUpdatedAt: new Date().toISOString(),
+              lastSyncError: message,
+              lastSyncFailedAt: new Date().toISOString(),
+            }
+          : {
+              lastSyncError: message,
+              lastSyncFailedAt: new Date().toISOString(),
+            },
+      );
+    }
     throw err;
   }
 }

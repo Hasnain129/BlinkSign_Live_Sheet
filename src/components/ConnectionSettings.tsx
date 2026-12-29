@@ -53,7 +53,7 @@ export function ConnectionSettings({
   const [workspaceId, setWorkspaceId] = useState(
     configStatus?.workspaceId || '1700113000001852001',
   );
-  const [viewId, setViewId] = useState(configStatus?.viewId || '1700113000087725444');
+  const [viewId, setViewId] = useState(configStatus?.viewId || '1700113000088101002');
   const [dataCenter, setDataCenter] = useState<ZohoDataCenterCode>(
     configStatus?.dataCenter || 'com',
   );
@@ -108,7 +108,7 @@ export function ConnectionSettings({
     if (!configStatus) return;
     setOrgId(configStatus.orgId || '666337204');
     setWorkspaceId(configStatus.workspaceId || '1700113000001852001');
-    setViewId(configStatus.viewId || '1700113000087725444');
+    setViewId(configStatus.viewId || '1700113000088101002');
     setDataCenter(configStatus.dataCenter || 'com');
   }, [configStatus]);
 

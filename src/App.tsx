@@ -185,8 +185,8 @@ export default function App() {
     };
   }, []);
 
-  const activeZohoWorkspaceId = sheetData?.workspaceId ?? configStatus?.workspaceId ?? '1700113000001852001';
-  const activeZohoViewId = sheetData?.viewId ?? configStatus?.viewId ?? '1700113000087725444';
+  const activeZohoWorkspaceId = configStatus?.workspaceId ?? sheetData?.workspaceId ?? '1700113000001852001';
+  const activeZohoViewId = configStatus?.viewId ?? sheetData?.viewId ?? '1700113000088101002';
   const annotationWorkspaceId = useMemo(
     () => getAnnotationWorkspaceId(activeZohoWorkspaceId, activeZohoViewId),
     [activeZohoWorkspaceId, activeZohoViewId],
@@ -595,9 +595,9 @@ export default function App() {
           return;
         }
 
-        const shouldBootstrapFirstExport = authOriginRef.current === 'login' || !existingJob?.hasCachedData;
+        // Browser refreshes, logins, and new tabs never trigger additional Zoho exports when data exists
         authOriginRef.current = 'restored';
-        if (shouldBootstrapFirstExport && !existingJob?.hasCachedData) {
+        if (!existingJob?.hasCachedData && !existingJob?.running) {
           await syncData('login');
           return;
         }
@@ -621,7 +621,7 @@ export default function App() {
     };
   }, [authenticated, ensureFastPolling, loadCachedSnapshot, syncData]);
 
-  // Passive observer to pick up server-side 90-minute background syncs and schedule updates (every 30s)
+  // Passive observer to pick up scheduled twice-daily background syncs and schedule updates (every 30s)
   useEffect(() => {
     if (!authenticated) return;
     const observer = window.setInterval(async () => {
@@ -1028,6 +1028,9 @@ export default function App() {
   const currentStatus = statusMeta[connectionStatus];
   const StatusIcon = currentStatus.icon;
 
+  const scheduleLabel = jobState?.scheduler?.scheduleLabel ?? 'Twice Daily';
+  const scheduleTimesLabel = jobState?.scheduler?.scheduleTimesLabel ?? '09:00 AM & 03:00 PM';
+  const scheduleTimeZone = jobState?.scheduler?.timeZone ?? 'Asia/Karachi';
   const lastSuccessfulSyncIso =
     jobState?.scheduler?.lastSuccessfulSyncAt ?? sheetData?.syncedAt ?? null;
   const nextScheduledSyncIso = jobState?.scheduler?.nextScheduledSyncAt ?? null;
@@ -1057,7 +1060,7 @@ export default function App() {
             Spreadsheet
           </span>
           <a
-            href="https://analytics.zoho.com/open-view/1700113000087725444"
+            href="https://analytics.zoho.com/open-view/1700113000088101002"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 py-1 hover:text-slate-900 whitespace-nowrap shrink-0"
@@ -1203,7 +1206,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Minimal Auto-Refresh Status Bar (90-minute server schedule) */}
+          {/* Minimal Auto-Refresh Status Bar (fixed twice-daily schedule) */}
           <div className="shrink-0 px-4 py-1.5 bg-white border-b border-[#e2e5e9] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11.5px] text-slate-600 tabular-nums">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
               <span className="font-medium text-slate-800 whitespace-nowrap">
@@ -1212,14 +1215,19 @@ export default function App() {
               <span aria-hidden="true" className="text-slate-300">
                 ·
               </span>
-              <span className="whitespace-nowrap">Refresh Interval: 90 Minutes</span>
+              <span className="whitespace-nowrap">
+                Refresh Schedule: <span className="text-slate-800">{scheduleLabel}</span>
+                <span className="hidden lg:inline text-slate-500">
+                  {' '}({scheduleTimesLabel} {scheduleTimeZone})
+                </span>
+              </span>
               <span aria-hidden="true" className="text-slate-300 hidden sm:inline">
                 ·
               </span>
               <span className="whitespace-nowrap">
                 Last Successful Sync:{' '}
                 <span className="text-slate-800">
-                  {formatSyncTimestamp(lastSuccessfulSyncIso)}
+                  {formatSyncTimestamp(lastSuccessfulSyncIso, scheduleTimeZone)}
                 </span>
               </span>
             </div>
@@ -1228,7 +1236,7 @@ export default function App() {
               <span className="whitespace-nowrap">
                 {isRetryPending ? 'Next Retry:' : 'Next Scheduled Sync:'}{' '}
                 <span className={isRetryPending ? 'text-[#b06000] font-medium' : 'text-slate-800'}>
-                  {formatSyncTimestamp(nextScheduledSyncIso)}
+                  {formatSyncTimestamp(nextScheduledSyncIso, scheduleTimeZone)}
                 </span>
               </span>
               <span aria-hidden="true" className="text-slate-300">
@@ -1561,7 +1569,7 @@ export default function App() {
                 ·
               </span>
               <span className="hidden sm:inline">
-                View {configStatus?.viewId ?? '1700113000087725444'}
+                View {configStatus?.viewId ?? '1700113000088101002'}
               </span>
             </div>
           </footer>
