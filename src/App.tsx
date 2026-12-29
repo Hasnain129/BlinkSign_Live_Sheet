@@ -17,11 +17,9 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth';
 import { AccessGate } from './components/AccessGate';
 import { ApiLogsPanel } from './components/ApiLogsPanel';
 import { SpreadsheetGrid } from './components/SpreadsheetGrid';
-import { auth, extractFirestoreErrorMessage, googleProvider } from './lib/firebase';
 import type {
   BootstrapMode,
   BulkJobSnapshot,
@@ -44,19 +42,17 @@ import {
   fetchAuthState,
   fetchBulkJobStatus,
   fetchCachedZohoData,
+  fetchComments,
   fetchZohoConfig,
   logoutSession,
+  saveCommentCell,
   setSessionToken,
   startBulkExportJob,
 } from './utils/apiClient';
 import {
   buildCellDocId,
   DEFAULT_COMMENTS_COLUMN_ID,
-  ensureWorkspaceInitialized,
   getAnnotationWorkspaceId,
-  saveCustomCellValue,
-  subscribeCustomCells,
-  subscribeCustomColumns,
 } from './utils/customColumnsStore';
 import { downloadExcel } from './utils/excelExport';
 import { computeRowRecordKeys, type RowKeyResolution } from './utils/recordKey';
@@ -106,10 +102,8 @@ export default function App() {
   const [columnWidthByKey, setColumnWidthByKey] = useState<Record<string, number>>({});
   const [selection, setSelection] = useState<CellRange | null>(null);
 
-  // Firebase Firestore comments state
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
-  const [commentsWorkspaceReady, setCommentsWorkspaceReady] = useState(false);
+  // Server-backed Firestore comments state (Firebase Admin SDK, blinksign-live-sheet)
+  const [commentsConfigured, setCommentsConfigured] = useState(false);
   const [commentsLoading, setCommentsLoading] = useState(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
   const [customColumns, setCustomColumns] = useState<CustomColumnDef[]>([]);
@@ -135,6 +129,7 @@ export default function App() {
   const serverlessModeRef = useRef<boolean>(false);
   const saveResetTimerRef = useRef<number | null>(null);
   const pendingSavesCountRef = useRef(0);
+  const lastCommentsFetchAtRef = useRef<number>(0);
 
   const stopFastPolling = useCallback(() => {
     if (fastPollTimerRef.current !== null) {
@@ -182,20 +177,6 @@ export default function App() {
     };
   }, []);
 
-  // Track Firebase Auth state for cross-device Firestore comments persistence
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setFirebaseAuthReady(true);
-      if (!user) {
-        setCommentsWorkspaceReady(false);
-        setCustomColumns([]);
-        setCustomCellsMap(new Map());
-      }
-    });
-    return () => unsub();
-  }, []);
-
   const activeZohoWorkspaceId = sheetData?.workspaceId ?? configStatus?.workspaceId ?? '1700113000001852001';
   const activeZohoViewId = sheetData?.viewId ?? configStatus?.viewId ?? '1700113000087725444';
   const annotationWorkspaceId = useMemo(
@@ -203,84 +184,68 @@ export default function App() {
     [activeZohoWorkspaceId, activeZohoViewId],
   );
 
-  // Initialize workspace & subscribe to existing custom columns & saved comments
+  // Load shared Comments column and saved comments directly from the session-protected server API
+  const loadCommentsFromServer = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!authenticated) return;
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setCommentsLoading(true);
+      }
+      lastCommentsFetchAtRef.current = Date.now();
+      try {
+        const res = await fetchComments(annotationWorkspaceId);
+        setCommentsConfigured(Boolean(res.configured));
+        setCommentsError(null);
+        setCustomColumns(res.columns);
+        const nextMap = new Map<string, CustomCellDoc>();
+        for (const cell of res.cells) {
+          nextMap.set(cell.cellId, cell);
+        }
+        setCustomCellsMap(nextMap);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
+          setSessionToken(null);
+          setAuthenticated(false);
+          return;
+        }
+        if (err instanceof ApiError && err.status === 503) {
+          setCommentsConfigured(false);
+        }
+        const message =
+          err instanceof Error ? err.message : 'Unable to load saved comments from the server.';
+        setCommentsError(message);
+      } finally {
+        if (!silent) {
+          setCommentsLoading(false);
+        }
+      }
+    },
+    [authenticated, annotationWorkspaceId],
+  );
+
+  // Automatically load all shared comments immediately after successful app login
   useEffect(() => {
-    if (!authenticated || !firebaseAuthReady || !firebaseUser?.email) {
-      setCommentsWorkspaceReady(false);
+    if (!authenticated) {
+      setCommentsConfigured(false);
       setCommentsLoading(false);
+      setCommentsError(null);
       return;
     }
-    let active = true;
-    let unsubColumns: (() => void) | null = null;
-    let unsubCells: (() => void) | null = null;
-    let columnsLoaded = false;
-    let cellsLoaded = false;
+    void loadCommentsFromServer();
+  }, [authenticated, annotationWorkspaceId, loadCommentsFromServer]);
 
-    const finishIfBothLoaded = () => {
-      if (active && columnsLoaded && cellsLoaded) {
-        setCommentsLoading(false);
-      }
+  // Quota-friendly cross-device sync: refresh shared comments when returning to the tab (min 60s gap)
+  useEffect(() => {
+    if (!authenticated) return;
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastCommentsFetchAtRef.current < 60_000) return;
+      void loadCommentsFromServer({ silent: true });
     };
-
-    setCommentsError(null);
-    setCommentsLoading(true);
-    (async () => {
-      try {
-        await ensureWorkspaceInitialized({
-          workspaceId: annotationWorkspaceId,
-          zohoWorkspaceId: activeZohoWorkspaceId,
-          zohoViewId: activeZohoViewId,
-          uid: firebaseUser.uid,
-          email: firebaseUser.email!,
-        });
-        if (!active) return;
-        setCommentsWorkspaceReady(true);
-
-        unsubColumns = subscribeCustomColumns(
-          annotationWorkspaceId,
-          (cols) => {
-            setCustomColumns(cols);
-            columnsLoaded = true;
-            finishIfBothLoaded();
-          },
-          (msg) => {
-            setCommentsLoading(false);
-            setCommentsError(extractFirestoreErrorMessage(new Error(msg)));
-          },
-        );
-        unsubCells = subscribeCustomCells(
-          annotationWorkspaceId,
-          (cellsMap) => {
-            setCustomCellsMap(cellsMap);
-            cellsLoaded = true;
-            finishIfBothLoaded();
-          },
-          (msg) => {
-            setCommentsLoading(false);
-            setCommentsError(extractFirestoreErrorMessage(new Error(msg)));
-          },
-        );
-      } catch (err) {
-        if (!active) return;
-        setCommentsWorkspaceReady(false);
-        setCommentsLoading(false);
-        setCommentsError(extractFirestoreErrorMessage(err));
-      }
-    })();
-
-    return () => {
-      active = false;
-      unsubColumns?.();
-      unsubCells?.();
-    };
-  }, [
-    authenticated,
-    firebaseAuthReady,
-    firebaseUser,
-    annotationWorkspaceId,
-    activeZohoWorkspaceId,
-    activeZohoViewId,
-  ]);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [authenticated, loadCommentsFromServer]);
 
   // Compute collision-free SHA-256 record keys whenever Zoho data refreshes
   useEffect(() => {
@@ -365,6 +330,7 @@ export default function App() {
 
   const applyLoadedPayload = useCallback(
     (payload: SheetDataPayload) => {
+      const prevSync = lastLoadedSyncRef.current;
       lastLoadedSyncRef.current = payload.syncedAt;
       setSheetData((prev) => {
         reconcileColumns(payload, prev);
@@ -375,8 +341,11 @@ export default function App() {
       }
       setConnectionStatus('connected');
       setSyncError(null);
+      if (prevSync && prevSync !== payload.syncedAt) {
+        void loadCommentsFromServer({ silent: true });
+      }
     },
-    [reconcileColumns],
+    [reconcileColumns, loadCommentsFromServer],
   );
 
   const loadCachedSnapshot = useCallback(async () => {
@@ -621,9 +590,18 @@ export default function App() {
     setJobState(null);
     setApiLogs([]);
     lastLoadedSyncRef.current = null;
+    lastCommentsFetchAtRef.current = 0;
     setConfigStatus(null);
     setSyncError(null);
     setConnectionStatus('disconnected');
+    setCommentsConfigured(false);
+    setCommentsLoading(false);
+    setCommentsError(null);
+    setCustomColumns([]);
+    setCustomCellsMap(new Map());
+    setCellStatuses({});
+    setGlobalSaveState('idle');
+    setGlobalSaveError(null);
     const state = await fetchAuthState().catch(() => null);
     if (state) setBootstrapMode(state.bootstrapMode);
   };
@@ -637,18 +615,6 @@ export default function App() {
     }
   };
 
-  const handleCommentsSignIn = async () => {
-    setCommentsError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const msg = extractFirestoreErrorMessage(err);
-      if (!msg.includes('popup-closed-by-user')) {
-        setCommentsError(msg);
-      }
-    }
-  };
-
   const handleSaveCustomCell = useCallback(
     async (params: {
       columnId: string;
@@ -656,14 +622,20 @@ export default function App() {
       recordIdLabel: string;
       value: string;
     }) => {
-      if (!firebaseUser || !commentsWorkspaceReady) {
+      if (!commentsConfigured) {
         setCommentsError(
-          'Comments backend migration is pending project upgrade. Double-click any Comments cell to connect for saving.',
+          'Comments database is not configured yet. Add FIREBASE_SERVICE_ACCOUNT_JSON in server environment secrets.',
         );
         return;
       }
       const cellId = buildCellDocId(params.columnId, params.recordKey);
       const existingCell = customCellsMap.get(cellId);
+      if (existingCell && existingCell.value === params.value) {
+        return;
+      }
+      if (!existingCell && params.value.trim() === '') {
+        return;
+      }
 
       pendingSavesCountRef.current += 1;
       setGlobalSaveState('saving');
@@ -674,20 +646,28 @@ export default function App() {
       }));
 
       try {
-        const result = await saveCustomCellValue({
+        const result = await saveCommentCell({
           workspaceId: annotationWorkspaceId,
           columnId: params.columnId,
           recordKey: params.recordKey,
           recordIdLabel: params.recordIdLabel,
           value: params.value,
-          uid: firebaseUser.uid,
-          existingCell,
+        });
+
+        setCustomCellsMap((prev) => {
+          const next = new Map(prev);
+          if (result.status === 'deleted') {
+            next.delete(cellId);
+          } else if (result.cell) {
+            next.set(cellId, result.cell);
+          }
+          return next;
         });
 
         pendingSavesCountRef.current = Math.max(0, pendingSavesCountRef.current - 1);
         setCellStatuses((prev) => ({
           ...prev,
-          [cellId]: { state: result === 'noop' ? 'idle' : 'saved' },
+          [cellId]: { state: result.status === 'noop' ? 'idle' : 'saved' },
         }));
 
         if (pendingSavesCountRef.current === 0) {
@@ -708,7 +688,13 @@ export default function App() {
         }
       } catch (err) {
         pendingSavesCountRef.current = Math.max(0, pendingSavesCountRef.current - 1);
-        const message = extractFirestoreErrorMessage(err);
+        if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
+          setSessionToken(null);
+          setAuthenticated(false);
+          return;
+        }
+        const message =
+          err instanceof Error ? err.message : 'Unable to save comment.';
         setGlobalSaveState('error');
         setGlobalSaveError(message);
         setCellStatuses((prev) => ({
@@ -717,7 +703,7 @@ export default function App() {
         }));
       }
     },
-    [firebaseUser, commentsWorkspaceReady, annotationWorkspaceId, customCellsMap],
+    [commentsConfigured, annotationWorkspaceId, customCellsMap],
   );
 
   // Always display permanent Comments column immediately after the last Zoho column
@@ -1257,7 +1243,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Firestore Comments Loading / Connection / Error Notice */}
+          {/* Server-Backed Firestore Comments Loading / Error Notice */}
           {commentsLoading && !commentsError && (
             <div
               role="status"
@@ -1265,24 +1251,7 @@ export default function App() {
               className="shrink-0 px-4 py-1.5 bg-[#f1f6fd] border-b border-[#c2d7fa] flex items-center gap-2 text-xs text-[#174ea6]"
             >
               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              <span>Loading saved custom columns and comments from Firestore...</span>
-            </div>
-          )}
-
-          {!commentsLoading && !commentsError && firebaseAuthReady && !firebaseUser && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="shrink-0 px-4 py-2 bg-[#fef7e0] border-b border-[#fbbc04]/40 flex items-center justify-between gap-3 text-xs text-[#8a5300]"
-            >
-              <div className="flex items-start gap-2 min-w-0">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="leading-snug">
-                  Saved custom columns and comments are not loaded yet on this domain because
-                  server-side Firebase Admin access is still blocked on the Starter Tier project.
-                  Double-click any cell in the Comments column to connect and load existing data.
-                </span>
-              </div>
+              <span>Loading saved comments...</span>
             </div>
           )}
 
@@ -1412,10 +1381,9 @@ export default function App() {
               isLoading={Boolean(jobState?.running) && !sheetData}
               onClearAllFilters={handleClearAllFilters}
               hasActiveFilters={hasActiveFilters}
-              canEditCustomCells={Boolean(firebaseUser && commentsWorkspaceReady)}
+              canEditCustomCells={commentsConfigured}
               cellStatuses={cellStatuses}
               onSaveCustomCell={handleSaveCustomCell}
-              onRequestCommentsAuth={() => void handleCommentsSignIn()}
             />
           )}
 

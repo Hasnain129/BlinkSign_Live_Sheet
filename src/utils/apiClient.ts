@@ -2,6 +2,8 @@ import type {
   BootstrapMode,
   BulkJobSnapshot,
   ConnectionTestResult,
+  CustomCellDoc,
+  CustomColumnDef,
   DataCenterOption,
   SanitizedApiLogEntry,
   SheetDataPayload,
@@ -229,5 +231,37 @@ export async function revealRefreshToken(password: string): Promise<{
 export async function diagnoseZohoOAuth(): Promise<ZohoOAuthDiagnostic> {
   return apiRequest('/api/zoho/oauth/diagnose', {
     method: 'POST',
+  });
+}
+
+export async function fetchComments(workspaceId?: string): Promise<{
+  ok: boolean;
+  configured: boolean;
+  workspaceId: string;
+  projectId: string;
+  databaseId: string;
+  columns: CustomColumnDef[];
+  cells: CustomCellDoc[];
+  fetchedAt: string;
+}> {
+  const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+  return apiRequest(`/api/comments${query}`);
+}
+
+export async function saveCommentCell(payload: {
+  workspaceId?: string;
+  columnId: string;
+  recordKey: string;
+  recordIdLabel: string;
+  value: string;
+}): Promise<{
+  ok: boolean;
+  status: 'saved' | 'deleted' | 'noop';
+  cellId: string;
+  cell?: CustomCellDoc;
+}> {
+  return apiRequest('/api/comments/cell', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
   });
 }

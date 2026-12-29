@@ -93,10 +93,10 @@ function writeTmpSnapshot(record: Omit<PersistedSnapshotRecord, 'version' | 'sav
  * - On Node.js (AI Studio): reads/writes atomically to `data/latest-snapshot.json`.
  * - On Vercel serverless: uses `/tmp/zoho-live-sheet/latest-snapshot.json` (per-instance warm cache).
  *
- * NOTE: The connected Firebase project (gen-lang-client-0459883385) is a Google-hosted Starter Tier
- * project without server-side IAM / Admin SDK access. To share snapshots & distributed locks across
- * all Vercel serverless instances using Firestore, upgrade the Firebase project to a user-owned
- * Google Cloud project (or attach a hosted KV store such as Upstash Redis).
+ * NOTE: Comments and annotations persist exclusively in the independent Firebase project
+ * (`blinksign-live-sheet`, `(default)` database) via server-side Firebase Admin SDK.
+ * Zoho snapshot caching & sync locks use `data/latest-snapshot.json` on Node.js or `/tmp`
+ * on Vercel serverless instances.
  */
 export function loadDurableSnapshot(): PersistedSnapshotRecord | null {
   if (isServerless()) {

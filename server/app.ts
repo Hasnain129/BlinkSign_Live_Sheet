@@ -19,6 +19,16 @@ import {
   unsealTokenCookiePayload,
   verifyAccessPassword,
 } from './auth.ts';
+import {
+  CommentsStoreError,
+  createAdminColumn,
+  deleteAdminColumnWithCells,
+  getAnnotationWorkspaceId,
+  getWorkspaceComments,
+  renameAdminColumn,
+  saveCommentCell,
+  verifyCommentsDatabaseConnection,
+} from './commentsStore.ts';
 import { handleCronSyncRequest } from './cronHandler.ts';
 import { ZOHO_DATA_CENTERS, type ZohoDataCenterCode } from './types.ts';
 import {
@@ -460,6 +470,145 @@ export function createApp(): express.Express {
       return;
     }
     res.json(cached);
+  });
+
+  // --- Server-Side Firestore Comments API (Firebase Admin SDK, blinksign-live-sheet) ---
+
+  const resolveActiveWorkspaceIds = (explicitWorkspaceId?: string) => {
+    const { config } = resolveZohoConfig();
+    const zohoWorkspaceId = config.workspaceId || '1700113000001852001';
+    const zohoViewId = config.viewId || '1700113000087725444';
+    const workspaceId =
+      explicitWorkspaceId && explicitWorkspaceId.trim()
+        ? explicitWorkspaceId.trim()
+        : getAnnotationWorkspaceId(zohoWorkspaceId, zohoViewId);
+    return { workspaceId, zohoWorkspaceId, zohoViewId };
+  };
+
+  app.get('/api/comments', requireAppAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    try {
+      const requestedWs =
+        typeof req.query['workspaceId'] === 'string' ? req.query['workspaceId'] : undefined;
+      const { workspaceId } = resolveActiveWorkspaceIds(requestedWs);
+      const data = await getWorkspaceComments(workspaceId);
+      res.json({ ok: true, configured: true, ...data });
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({
+          ok: false,
+          configured: err.code !== 'FIREBASE_NOT_CONFIGURED' && err.code !== 'FIREBASE_INVALID_CREDENTIALS',
+          code: err.code,
+          error: err.message,
+        });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to load comments.' });
+    }
+  });
+
+  app.put('/api/comments/cell', requireAppAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    try {
+      const requestedWs =
+        typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined;
+      const { workspaceId, zohoWorkspaceId, zohoViewId } = resolveActiveWorkspaceIds(requestedWs);
+      const result = await saveCommentCell({
+        workspaceId,
+        zohoWorkspaceId,
+        zohoViewId,
+        columnId: typeof req.body?.columnId === 'string' ? req.body.columnId : '',
+        recordKey: typeof req.body?.recordKey === 'string' ? req.body.recordKey : '',
+        recordIdLabel: typeof req.body?.recordIdLabel === 'string' ? req.body.recordIdLabel : '',
+        value: req.body?.value,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({
+          ok: false,
+          code: err.code,
+          error: err.message,
+        });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to save comment.' });
+    }
+  });
+
+  app.post('/api/comments/columns', requireAdminAuth, async (req, res) => {
+    try {
+      const requestedWs =
+        typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined;
+      const { workspaceId, zohoWorkspaceId, zohoViewId } = resolveActiveWorkspaceIds(requestedWs);
+      const column = await createAdminColumn({
+        workspaceId,
+        zohoWorkspaceId,
+        zohoViewId,
+        name: req.body?.name,
+        order: req.body?.order,
+      });
+      res.status(201).json({ ok: true, column });
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to create column.' });
+    }
+  });
+
+  app.patch('/api/comments/columns/:columnId', requireAdminAuth, async (req, res) => {
+    try {
+      const requestedWs =
+        typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined;
+      const { workspaceId } = resolveActiveWorkspaceIds(requestedWs);
+      const result = await renameAdminColumn({
+        workspaceId,
+        columnId: req.params['columnId'] ?? '',
+        name: req.body?.name,
+      });
+      res.json({ ok: true, column: result });
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to rename column.' });
+    }
+  });
+
+  app.delete('/api/comments/columns/:columnId', requireAdminAuth, async (req, res) => {
+    try {
+      const requestedWs =
+        typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined;
+      const { workspaceId } = resolveActiveWorkspaceIds(requestedWs);
+      const result = await deleteAdminColumnWithCells({
+        workspaceId,
+        columnId: req.params['columnId'] ?? '',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to delete column.' });
+    }
+  });
+
+  app.post('/api/comments/verify', requireAdminAuth, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    try {
+      const result = await verifyCommentsDatabaseConnection();
+      res.json(result);
+    } catch (err) {
+      if (err instanceof CommentsStoreError) {
+        res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Unable to verify comments database.' });
+    }
   });
 
   return app;

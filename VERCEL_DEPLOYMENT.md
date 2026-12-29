@@ -1,6 +1,6 @@
 # Deploying Zoho Live Sheet to Vercel
 
-This guide explains how to deploy **Zoho Live Sheet** from GitHub to Vercel while keeping all existing Zoho Analytics credentials, password protection, custom columns, comments, and Google Authentication intact.
+This guide explains how to deploy **Zoho Live Sheet** from GitHub to Vercel while keeping all existing Zoho Analytics credentials, password protection, and shared server-backed comments intact.
 
 ---
 
@@ -41,6 +41,7 @@ In **Vercel Project → Settings → Environment Variables** (enable for **Produ
 | `ZOHO_WORKSPACE_ID` | **Yes** | `1700113000001852001` |
 | `ZOHO_VIEW_ID` | **Yes** | `1700113000087725444` |
 | `ZOHO_DATA_CENTER` | **Yes** | `com` |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | **Yes** | Complete service account JSON for Firebase project `blinksign-live-sheet` (`(default)` Firestore database). Never prefix with `VITE_`. |
 
 > **Security note:** None of these variables start with `VITE_`, so they are strictly server-side and never sent to browser JavaScript.
 
@@ -55,14 +56,8 @@ After your Vercel deployment URL is live (e.g., `https://your-app.vercel.app`):
    ```text
    https://your-app.vercel.app/auth/callback
    ```
-2. **Firebase Console → Authentication → Settings → Authorized domains:**
-   Add:
-   ```text
-   your-app.vercel.app
-   ```
-   This keeps Google Sign-In working for Firestore custom columns and comments on your Vercel domain.
-
-*(Your existing Firestore database `ai-studio-zoholivesheet-ad197add-5a5a-4e4f-9306-db12ee0ed35a`, rules, custom columns, comments, and authorized email invites are already tied to the existing Firebase web configuration in `firebase-applet-config.json` and remain completely untouched.)*
+2. **Firebase Console (`blinksign-live-sheet`) → Firestore Database → Rules:**
+   Confirm the `(default)` Firestore database exists and publish locked-down default-deny rules (`allow read, write: if false;`) from `firestore.rules`. No Google Sign-In authorized domains are needed because all comment reads and writes run server-side through the Firebase Admin SDK behind your application password session.
 
 ---
 
@@ -93,14 +88,15 @@ curl -X POST "https://your-app.vercel.app/api/cron/sync" \
 
 ---
 
-## 6. Cross-Instance Firestore Snapshots & Distributed Lock Note
+## 6. Independent Firestore Architecture (`blinksign-live-sheet`)
 
-Your current Firebase project (`gen-lang-client-0459883385`) was provisioned as a **Google-hosted Starter Tier** project. Starter Tier projects do not allow server-side IAM / `firebase-admin` access from external deployments like Vercel.
+Comments persistence runs exclusively through the server-side Firebase Admin SDK connected to your dedicated Firebase project:
 
-Because of this:
-- **Custom columns, comments, Google Sign-In, and authorized invites** continue working 100% identically via client-side Firebase SDK + existing `firestore.rules`.
-- **Server-side Zoho snapshot caching & sync locking on Vercel** currently use per-instance memory and `/tmp` storage rather than server-side Firestore.
-- **If you want cross-instance shared Zoho snapshots and distributed sync locks in Firestore on Vercel:** upgrade the project to a user-owned Google Cloud project (see [Starter Tier documentation](https://docs.cloud.google.com/docs/starter-tier) and [Google Cloud Console](https://console.cloud.google.com/welcome)), or connect a hosted KV store such as Upstash Redis.
+- **Project ID:** `blinksign-live-sheet` (strictly enforced at runtime — any other project ID is rejected)
+- **Firestore Database ID:** `(default)`
+- **Authentication:** Application password session (`requireAppAuth`), with zero client-side Firebase SDK or Google Sign-In
+- **Security:** `firestore.rules` locks down all direct client access (`allow read, write: if false;`)
+- **Zoho Snapshot Caching & Sync Locks:** Use `data/latest-snapshot.json` on Node.js and per-instance `/tmp` storage on Vercel serverless functions.
 
 ---
 

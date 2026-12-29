@@ -74,7 +74,6 @@ interface SpreadsheetGridProps {
     recordIdLabel: string;
     value: string;
   }) => Promise<void>;
-  onRequestCommentsAuth: () => void;
 }
 
 export function SpreadsheetGrid({
@@ -99,7 +98,6 @@ export function SpreadsheetGrid({
   canEditCustomCells,
   cellStatuses,
   onSaveCustomCell,
-  onRequestCommentsAuth,
 }: SpreadsheetGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
@@ -195,10 +193,7 @@ export function SpreadsheetGrid({
       const col = columns[colIndex];
       const row = displayRows[rowIndex];
       if (!col || !row || col.source !== 'custom' || !col.customColumnId) return;
-      if (!canEditCustomCells) {
-        onRequestCommentsAuth();
-        return;
-      }
+      if (!canEditCustomCells) return;
       if (!row.recordKey) return;
       const currentVal = formatCellDisplay(row.values[colIndex] ?? null);
       editCommittedRef.current = false;
@@ -216,7 +211,7 @@ export function SpreadsheetGrid({
         end: { row: rowIndex, col: colIndex },
       });
     },
-    [columns, displayRows, canEditCustomCells, onRequestCommentsAuth, onSelectionChange],
+    [columns, displayRows, canEditCustomCells, onSelectionChange],
   );
 
   const commitActiveEdit = useCallback(
@@ -485,7 +480,7 @@ export function SpreadsheetGrid({
             <span className="text-[11px] text-slate-400 truncate select-none">
               {canEditCustomCells
                 ? 'Double-click cell or press Enter to add a comment'
-                : 'Double-click cell to connect and edit comment'}
+                : 'Comments database is not configured yet'}
             </span>
           )}
         </div>
