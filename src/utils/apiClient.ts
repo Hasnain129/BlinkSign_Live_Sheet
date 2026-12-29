@@ -49,6 +49,7 @@ export class ApiError extends Error {
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
+  headers.set('X-Requested-With', 'ZohoLiveSheet');
   if (inMemorySessionToken) {
     headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
   }
@@ -60,6 +61,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers,
     credentials: 'include',
+    cache: 'no-store',
   });
 
   const text = await response.text();
@@ -93,6 +95,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function fetchAuthState(): Promise<{
   authenticated: boolean;
+  sessionExpiresAt?: string | null;
   bootstrapMode: BootstrapMode;
   dataCenters: DataCenterOption[];
 }> {

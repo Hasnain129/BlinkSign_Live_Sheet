@@ -3,12 +3,16 @@ import cookieParser from 'cookie-parser';
 import {
   OAUTH_STATE_COOKIE_NAME,
   PENDING_REFRESH_COOKIE_NAME,
+  applyNoStoreHeaders,
   claimInitialPassword,
+  clearSessionCookie,
   consumeOAuthState,
   createOAuthState,
-  extractBearerToken,
+  extractSessionToken,
   getAuthBootstrapState,
   getRedirectUri,
+  getSessionExpiryMs,
+  isSafeCookieMutationRequest,
   isValidSessionToken,
   issueSessionToken,
   renderOAuthCallbackHtml,
@@ -16,6 +20,7 @@ import {
   requireAppAuth,
   revokeSessionToken,
   sealTokenCookiePayload,
+  setSessionCookie,
   unsealTokenCookiePayload,
   verifyAccessPassword,
 } from './auth.ts';
@@ -82,11 +87,17 @@ export function createApp(): express.Express {
   // --- Application Access Authentication Routes ---
 
   app.get('/api/auth/state', (req, res) => {
-    const token = extractBearerToken(req);
+    applyNoStoreHeaders(res);
+    const { token, source } = extractSessionToken(req);
     const authenticated = isValidSessionToken(token);
+    if (!authenticated && source === 'cookie') {
+      clearSessionCookie(res);
+    }
+    const expiresAtMs = authenticated ? getSessionExpiryMs(token) : null;
     const bootstrap = getAuthBootstrapState();
     res.json({
       authenticated,
+      sessionExpiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
       bootstrapMode: bootstrap.mode,
       dataCenters: Object.values(ZOHO_DATA_CENTERS).map((dc) => ({
         code: dc.code,
@@ -98,6 +109,7 @@ export function createApp(): express.Express {
   });
 
   app.post('/api/auth/setup', async (req, res) => {
+    applyNoStoreHeaders(res);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const result = await claimInitialPassword(password);
     if (!result.ok) {
@@ -105,10 +117,12 @@ export function createApp(): express.Express {
       return;
     }
     const sessionToken = issueSessionToken();
+    setSessionCookie(res, sessionToken);
     res.json({ ok: true, sessionToken });
   });
 
   app.post('/api/auth/login', async (req, res) => {
+    applyNoStoreHeaders(res);
     const bootstrap = getAuthBootstrapState();
     if (bootstrap.mode === 'needs-setup') {
       res.status(400).json({
@@ -129,12 +143,22 @@ export function createApp(): express.Express {
       return;
     }
     const sessionToken = issueSessionToken();
+    setSessionCookie(res, sessionToken);
     res.json({ ok: true, sessionToken });
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const token = extractBearerToken(req);
+    applyNoStoreHeaders(res);
+    const { token, source } = extractSessionToken(req);
+    if (source === 'cookie' && !isSafeCookieMutationRequest(req)) {
+      res.status(403).json({
+        error: 'Cross-site request rejected.',
+        code: 'CSRF_REJECTED',
+      });
+      return;
+    }
     revokeSessionToken(token);
+    clearSessionCookie(res);
     res.json({ ok: true });
   });
 

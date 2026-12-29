@@ -130,6 +130,7 @@ export default function App() {
   const saveResetTimerRef = useRef<number | null>(null);
   const pendingSavesCountRef = useRef(0);
   const lastCommentsFetchAtRef = useRef<number>(0);
+  const authOriginRef = useRef<'none' | 'restored' | 'login'>('none');
 
   const stopFastPolling = useCallback(() => {
     if (fastPollTimerRef.current !== null) {
@@ -157,7 +158,7 @@ export default function App() {
     return () => window.clearInterval(tick);
   }, [authenticated]);
 
-  // Check initial auth bootstrap state
+  // Check initial persistent session state via HttpOnly cookie before showing login or app
   useEffect(() => {
     let active = true;
     (async () => {
@@ -165,9 +166,16 @@ export default function App() {
         const state = await fetchAuthState();
         if (!active) return;
         setBootstrapMode(state.bootstrapMode);
-        setAuthenticated(state.authenticated);
+        if (state.authenticated) {
+          authOriginRef.current = 'restored';
+          setAuthenticated(true);
+        } else {
+          authOriginRef.current = 'none';
+          setAuthenticated(false);
+        }
       } catch {
-        // Keep unauthenticated state
+        // Keep unauthenticated state if session check cannot reach server
+        authOriginRef.current = 'none';
       } finally {
         if (active) setAuthLoading(false);
       }
@@ -205,6 +213,7 @@ export default function App() {
         setCustomCellsMap(nextMap);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
+          authOriginRef.current = 'none';
           setSessionToken(null);
           setAuthenticated(false);
           return;
@@ -423,6 +432,7 @@ export default function App() {
             if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
               activeJobIdRef.current = null;
               stopFastPolling();
+              authOriginRef.current = 'none';
               setSessionToken(null);
               setAuthenticated(false);
               setConnectionStatus('disconnected');
@@ -462,6 +472,7 @@ export default function App() {
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
+          authOriginRef.current = 'none';
           setSessionToken(null);
           setAuthenticated(false);
           setConnectionStatus('disconnected');
@@ -487,10 +498,11 @@ export default function App() {
     [applyJobSnapshot, ensureFastPolling],
   );
 
-  // Immediately after login: keep Spreadsheet View default, restore cached snapshot, and auto-fetch live data
+  // After auth: always load config & existing cached snapshot; only start a new Bulk Export on fresh password login
   useEffect(() => {
     if (!authenticated) return;
     let active = true;
+    const isFreshLogin = authOriginRef.current === 'login';
 
     (async () => {
       try {
@@ -501,13 +513,19 @@ export default function App() {
         if (!active) return;
         setConfigStatus(cfg);
 
+        let loadedCached = false;
         if (existingJob) {
           setJobState(existingJob);
           setApiLogs(existingJob.logs);
           if (existingJob.hasCachedData) {
-            await loadCachedSnapshot().catch(() => {});
+            await loadCachedSnapshot()
+              .then(() => {
+                loadedCached = true;
+              })
+              .catch(() => {});
           }
           if (existingJob.running) {
+            authOriginRef.current = 'restored';
             setConnectionStatus('syncing');
             ensureFastPolling();
             return;
@@ -515,15 +533,25 @@ export default function App() {
         }
 
         if (!cfg.configured) {
+          authOriginRef.current = 'restored';
           setConnectionStatus('disconnected');
           return;
         }
 
-        // Automatically trigger a live Bulk Export sync right after successful login
+        // Restoring a persistent session or refreshing the browser must NOT start a new Bulk Export job
+        if (!isFreshLogin) {
+          setConnectionStatus(loadedCached ? 'connected' : 'disconnected');
+          return;
+        }
+
+        // Fresh password login: trigger a live Bulk Export sync once
+        authOriginRef.current = 'restored';
         await syncData('login');
       } catch (err) {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
+          authOriginRef.current = 'none';
+          setSessionToken(null);
           setAuthenticated(false);
           return;
         }
@@ -583,6 +611,7 @@ export default function App() {
 
   const handleLockApp = async () => {
     activeJobIdRef.current = null;
+    authOriginRef.current = 'none';
     stopFastPolling();
     await logoutSession();
     setAuthenticated(false);
@@ -908,8 +937,13 @@ export default function App() {
 
   if (authLoading) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-white text-sm text-slate-500">
-        Loading Zoho Live Sheet...
+      <div
+        className="h-screen w-screen flex flex-col items-center justify-center gap-3 bg-[#f8f9fa] text-sm text-slate-600"
+        role="status"
+        aria-live="polite"
+      >
+        <Loader2 className="w-5 h-5 animate-spin text-[#188038]" aria-hidden="true" />
+        <span>Checking session...</span>
       </div>
     );
   }
@@ -918,7 +952,10 @@ export default function App() {
     return (
       <AccessGate
         bootstrapMode={bootstrapMode}
-        onAuthenticated={() => setAuthenticated(true)}
+        onAuthenticated={() => {
+          authOriginRef.current = 'login';
+          setAuthenticated(true);
+        }}
       />
     );
   }

@@ -1,13 +1,18 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const MAX_REVOKED_TOKENS = 1000;
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const MAX_REVOKED_TOKENS = 2000;
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CONSUMED_STATES = 500;
 
+export const SESSION_COOKIE_NAME = 'zls_session';
 export const OAUTH_STATE_COOKIE_NAME = 'zoho_oauth_state_nonce';
 export const PENDING_REFRESH_COOKIE_NAME = 'zoho_pending_refresh_token';
+const CSRF_HEADER_NAME = 'x-requested-with';
+const CSRF_HEADER_VALUE = 'ZohoLiveSheet';
+const SESSION_TOKEN_REGEX = /^([a-f0-9]{10,16}\.[a-f0-9]{32}\.[a-f0-9]{12}\.[a-f0-9]{64})$/i;
 
 interface PasswordHashRecord {
   saltHex: string;
@@ -210,32 +215,116 @@ export async function verifyAdminPassword(candidate: string): Promise<boolean> {
   return verifyAccessPassword(candidate);
 }
 
+function getPasswordVersionTag(): string {
+  const envPass = getEnvAccessPassword();
+  if (envPass.length > 0) {
+    return crypto
+      .createHmac('sha256', 'zoho-live-sheet-pw-ver-v1')
+      .update(envPass, 'utf8')
+      .digest('hex')
+      .slice(0, 12);
+  }
+  const claimed = globalAuthStore.__zlsClaimedPasswordHash;
+  if (claimed) {
+    return crypto
+      .createHmac('sha256', 'zoho-live-sheet-pw-ver-v1')
+      .update(`${claimed.saltHex}:${claimed.hashHex}`, 'utf8')
+      .digest('hex')
+      .slice(0, 12);
+  }
+  return '000000000000';
+}
+
+export function applyNoStoreHeaders(res: Response): void {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+}
+
+export function setSessionCookie(res: Response, token: string): void {
+  const expiresUtc = new Date(Date.now() + SESSION_TTL_MS).toUTCString();
+  const cookieValue = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+    `Expires=${expiresUtc}`,
+    'Path=/',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ].join('; ');
+  res.append('Set-Cookie', cookieValue);
+}
+
+export function clearSessionCookie(res: Response): void {
+  const cookieValue = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'Path=/',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ].join('; ');
+  res.append('Set-Cookie', cookieValue);
+}
+
 /**
- * Issues a stateless HMAC-SHA256 signed Bearer token:
- * `<expiresAtMsHex>.<nonceHex>.<hmacHex>`
- * Works reliably across stateless Vercel serverless instances.
+ * Issues a stateless HMAC-SHA256 signed session token (30-day TTL):
+ * `<expiresAtMsHex>.<nonceHex>.<passwordVersionHex12>.<hmacHex>`
+ * Works reliably across Vercel serverless instances, restarts, and redeployments
+ * when SESSION_SECRET (or APP_ACCESS_PASSWORD) is configured.
  */
 export function issueSessionToken(): string {
   const expiresAtHex = (Date.now() + SESSION_TTL_MS).toString(16);
   const nonceHex = crypto.randomBytes(16).toString('hex');
-  const payload = `${expiresAtHex}.${nonceHex}`;
+  const pwVersionHex = getPasswordVersionTag();
+  const payload = `${expiresAtHex}.${nonceHex}.${pwVersionHex}`;
   const signatureHex = hmacSign(payload);
   return `${payload}.${signatureHex}`;
 }
 
-export function extractBearerToken(req: Request): string | null {
+export function extractSessionToken(req: Request): {
+  token: string | null;
+  source: 'bearer' | 'cookie' | null;
+} {
   const header = req.headers.authorization;
-  if (!header || typeof header !== 'string') return null;
-  const match = /^Bearer\s+([a-f0-9]{10,16}\.[a-f0-9]{32}\.[a-f0-9]{64})$/i.exec(header.trim());
-  return match ? match[1].toLowerCase() : null;
+  if (header && typeof header === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    if (match && SESSION_TOKEN_REGEX.test(match[1].trim())) {
+      return { token: match[1].trim().toLowerCase(), source: 'bearer' };
+    }
+  }
+
+  const rawCookie = req.cookies?.[SESSION_COOKIE_NAME];
+  if (typeof rawCookie === 'string' && rawCookie.trim()) {
+    const decoded = rawCookie.trim();
+    if (SESSION_TOKEN_REGEX.test(decoded)) {
+      return { token: decoded.toLowerCase(), source: 'cookie' };
+    }
+  }
+
+  return { token: null, source: null };
+}
+
+export function extractBearerToken(req: Request): string | null {
+  return extractSessionToken(req).token;
+}
+
+export function getSessionExpiryMs(token: string | null): number | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 4) return null;
+  const exp = Number.parseInt(parts[0], 16);
+  return Number.isFinite(exp) ? exp : null;
 }
 
 export function isValidSessionToken(token: string | null): boolean {
-  if (!token) return false;
+  if (!token || !SESSION_TOKEN_REGEX.test(token)) return false;
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [expiresAtHex, nonceHex, signatureHex] = parts;
-  if (!expiresAtHex || !nonceHex || !signatureHex) return false;
+  if (parts.length !== 4) return false;
+  const [expiresAtHex, nonceHex, pwVersionHex, signatureHex] = parts;
+  if (!expiresAtHex || !nonceHex || !pwVersionHex || !signatureHex) return false;
 
   const expiresAt = Number.parseInt(expiresAtHex, 16);
   const now = Date.now();
@@ -243,12 +332,18 @@ export function isValidSessionToken(token: string | null): boolean {
     return false;
   }
 
-  const expectedSig = hmacSign(`${expiresAtHex}.${nonceHex}`);
+  const expectedSig = hmacSign(`${expiresAtHex}.${nonceHex}.${pwVersionHex}`);
   if (!timingSafeHexEqual(signatureHex, expectedSig)) {
     return false;
   }
 
-  // Check best-effort local revocation list for immediate same-instance logout
+  // Rotating APP_ACCESS_PASSWORD invalidates existing sessions across all instances
+  const currentVersion = getPasswordVersionTag();
+  if (!timingSafeHexEqual(pwVersionHex, currentVersion)) {
+    return false;
+  }
+
+  // Immediate same-instance revocation on Lock
   pruneExpiryMap(revokedTokens, MAX_REVOKED_TOKENS, now);
   if (revokedTokens.has(token)) {
     return false;
@@ -258,19 +353,70 @@ export function isValidSessionToken(token: string | null): boolean {
 
 export function revokeSessionToken(token: string | null): void {
   if (!token) return;
-  const parts = token.split('.');
-  const exp = parts.length === 3 ? Number.parseInt(parts[0], 16) : NaN;
+  const exp = getSessionExpiryMs(token);
   const now = Date.now();
   pruneExpiryMap(revokedTokens, MAX_REVOKED_TOKENS, now);
-  revokedTokens.set(token, Number.isFinite(exp) && exp > now ? exp : now + SESSION_TTL_MS);
+  revokedTokens.set(token, exp && exp > now ? exp : now + SESSION_TTL_MS);
+}
+
+/**
+ * CSRF guard for cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`).
+ * Accepts requests carrying the custom `X-Requested-With: ZohoLiveSheet` header OR
+ * a verified same-host `Origin`.
+ */
+export function isSafeCookieMutationRequest(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+
+  const customHeader = req.headers[CSRF_HEADER_NAME];
+  if (typeof customHeader === 'string' && customHeader.trim() === CSRF_HEADER_VALUE) {
+    return true;
+  }
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.trim()) {
+    try {
+      const originHost = new URL(origin.trim()).host.toLowerCase();
+      const allowedHosts = new Set<string>();
+      const fwdHost = req.headers['x-forwarded-host'];
+      if (typeof fwdHost === 'string' && fwdHost.trim()) {
+        allowedHosts.add(fwdHost.split(',')[0].trim().toLowerCase());
+      }
+      if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
+        allowedHosts.add(req.headers.host.trim().toLowerCase());
+      }
+      try {
+        allowedHosts.add(new URL(getAppUrl()).host.toLowerCase());
+      } catch {
+        // Ignore invalid APP_URL fallback
+      }
+      return allowedHosts.has(originHost);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 export function requireAppAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
+  const { token, source } = extractSessionToken(req);
   if (!isValidSessionToken(token)) {
+    if (source === 'cookie') {
+      clearSessionCookie(res);
+    }
     res.status(401).json({
       error: 'Authorized application session required. Please unlock Zoho Live Sheet first.',
       code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  if (source === 'cookie' && !isSafeCookieMutationRequest(req)) {
+    res.status(403).json({
+      error: 'Cross-site request rejected. Refresh the page and try again.',
+      code: 'CSRF_REJECTED',
     });
     return;
   }
@@ -301,11 +447,21 @@ export async function requireAdminAuth(
   res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
 
-  const token = extractBearerToken(req);
+  const { token, source } = extractSessionToken(req);
   if (!isValidSessionToken(token)) {
+    if (source === 'cookie') {
+      clearSessionCookie(res);
+    }
     res.status(401).json({
       error: 'Authorized application session required.',
       code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  if (source === 'cookie' && !isSafeCookieMutationRequest(req)) {
+    res.status(403).json({
+      error: 'Cross-site request rejected.',
+      code: 'CSRF_REJECTED',
     });
     return;
   }
