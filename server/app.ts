@@ -42,8 +42,8 @@ import {
   clearSanitizedApiLogs,
   diagnoseZohoOAuth,
   exchangeOAuthCodeForRefreshToken,
-  getBulkJobSnapshot,
-  getLastCachedPayload,
+  getBulkJobSnapshotAsync,
+  getLastCachedPayloadAsync,
   getPublicConfigStatus,
   getRefreshTokenForAuthorizedReveal,
   getSanitizedApiLogs,
@@ -422,6 +422,7 @@ export function createApp(): express.Express {
   // --- Asynchronous Bulk Export Job Endpoints ---
 
   app.post('/api/zoho/jobs/start', requireAppAuth, async (req, res) => {
+    applyNoStoreHeaders(res);
     try {
       const status = getPublicConfigStatus();
       if (!status.configured) {
@@ -437,6 +438,7 @@ export function createApp(): express.Express {
       const snapshot = await startBulkExportJob(trigger);
       res.json(snapshot);
     } catch (err) {
+      const hasCachedData = Boolean(await getLastCachedPayloadAsync().catch(() => null));
       if (err instanceof ZohoApiError) {
         res
           .status(err.status === 502 || err.status === 503 || err.status === 504 ? 500 : err.status)
@@ -444,13 +446,13 @@ export function createApp(): express.Express {
             error: err.message,
             zohoCode: err.zohoCode,
             needsCredentials: err.needsCredentials,
-            hasCachedData: Boolean(getLastCachedPayload()),
+            hasCachedData,
           });
         return;
       }
       res.status(500).json({
         error: 'Failed to start Zoho Bulk Export job.',
-        hasCachedData: Boolean(getLastCachedPayload()),
+        hasCachedData,
       });
     }
   });
@@ -460,6 +462,7 @@ export function createApp(): express.Express {
   app.post('/api/cron/sync', handleCronSyncRequest);
 
   app.get('/api/zoho/jobs/status', requireAppAuth, async (req, res) => {
+    applyNoStoreHeaders(res);
     const jobIdParam = typeof req.query['jobId'] === 'string' ? req.query['jobId'].trim() : '';
     if (isServerlessMode() && jobIdParam) {
       try {
@@ -475,7 +478,7 @@ export function createApp(): express.Express {
         return;
       }
     }
-    res.json(getBulkJobSnapshot());
+    res.json(await getBulkJobSnapshotAsync());
   });
 
   app.get('/api/zoho/logs', requireAppAuth, (_req, res) => {
@@ -487,8 +490,9 @@ export function createApp(): express.Express {
     res.json({ ok: true, logs: [] });
   });
 
-  app.get('/api/zoho/data/cached', requireAppAuth, (_req, res) => {
-    const cached = getLastCachedPayload();
+  app.get('/api/zoho/data/cached', requireAppAuth, async (_req, res) => {
+    applyNoStoreHeaders(res);
+    const cached = await getLastCachedPayloadAsync();
     if (!cached) {
       res.status(404).json({ error: 'No cached snapshot available yet.' });
       return;

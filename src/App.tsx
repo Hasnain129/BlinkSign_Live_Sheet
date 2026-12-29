@@ -388,10 +388,10 @@ export default function App() {
         }
         if (
           snapshot.hasCachedData &&
-          snapshot.completedSyncedAt &&
-          snapshot.completedSyncedAt !== lastLoadedSyncRef.current
+          (!lastLoadedSyncRef.current ||
+            (snapshot.completedSyncedAt && snapshot.completedSyncedAt !== lastLoadedSyncRef.current))
         ) {
-          await loadCachedSnapshot();
+          await loadCachedSnapshot().catch(() => {});
         } else if (snapshot.hasCachedData && lastLoadedSyncRef.current) {
           setConnectionStatus('connected');
         }
@@ -405,7 +405,7 @@ export default function App() {
       }
 
       if (snapshot.hasCachedData && lastLoadedSyncRef.current) {
-        setConnectionStatus('connected');
+        setConnectionStatus(snapshot.error && snapshot.scheduler.consecutiveFailures > 0 ? 'error' : 'connected');
       }
     },
     [applyLoadedPayload, loadCachedSnapshot, stopFastPolling],
@@ -498,11 +498,47 @@ export default function App() {
     [applyJobSnapshot, ensureFastPolling],
   );
 
-  // After auth: always load config & existing cached snapshot; only start a new Bulk Export on fresh password login
+  // After auth: always load config & persisted snapshot first; never start a new Bulk Export if a valid snapshot already exists
   useEffect(() => {
     if (!authenticated) return;
     let active = true;
-    const isFreshLogin = authOriginRef.current === 'login';
+
+    const tryLoadSnapshotWithRetry = async (): Promise<{
+      loaded: boolean;
+      error: string | null;
+    }> => {
+      try {
+        await loadCachedSnapshot();
+        return { loaded: true, error: null };
+      } catch (firstErr) {
+        if (firstErr instanceof ApiError && firstErr.status === 404) {
+          return { loaded: false, error: null };
+        }
+        if (firstErr instanceof ApiError && firstErr.status === 401) {
+          throw firstErr;
+        }
+        // Single transient retry before surfacing error
+        await new Promise((r) => window.setTimeout(r, 400));
+        try {
+          await loadCachedSnapshot();
+          return { loaded: true, error: null };
+        } catch (retryErr) {
+          if (retryErr instanceof ApiError && retryErr.status === 404) {
+            return { loaded: false, error: null };
+          }
+          if (retryErr instanceof ApiError && retryErr.status === 401) {
+            throw retryErr;
+          }
+          return {
+            loaded: false,
+            error:
+              retryErr instanceof Error
+                ? retryErr.message
+                : 'Unable to load the saved spreadsheet snapshot.',
+          };
+        }
+      }
+    };
 
     (async () => {
       try {
@@ -513,23 +549,37 @@ export default function App() {
         if (!active) return;
         setConfigStatus(cfg);
 
-        let loadedCached = false;
         if (existingJob) {
           setJobState(existingJob);
           setApiLogs(existingJob.logs);
-          if (existingJob.hasCachedData) {
-            await loadCachedSnapshot()
-              .then(() => {
-                loadedCached = true;
-              })
-              .catch(() => {});
+        }
+
+        // Always attempt to hydrate persisted snapshot directly (survives cold starts & refreshes)
+        const snapResult = await tryLoadSnapshotWithRetry();
+        if (!active) return;
+
+        if (existingJob?.running) {
+          setConnectionStatus('syncing');
+          ensureFastPolling();
+          return;
+        }
+
+        if (snapResult.error) {
+          setSyncError(snapResult.error);
+          setConnectionStatus('error');
+          return;
+        }
+
+        if (snapResult.loaded) {
+          authOriginRef.current = 'restored';
+          if (existingJob?.error && existingJob.scheduler.consecutiveFailures > 0) {
+            setSyncError(existingJob.error);
+            setConnectionStatus('error');
+          } else {
+            setSyncError(null);
+            setConnectionStatus('connected');
           }
-          if (existingJob.running) {
-            authOriginRef.current = 'restored';
-            setConnectionStatus('syncing');
-            ensureFastPolling();
-            return;
-          }
+          return;
         }
 
         if (!cfg.configured) {
@@ -538,15 +588,21 @@ export default function App() {
           return;
         }
 
-        // Restoring a persistent session or refreshing the browser must NOT start a new Bulk Export job
-        if (!isFreshLogin) {
-          setConnectionStatus(loadedCached ? 'connected' : 'disconnected');
+        // Only start an initial Bulk Export automatically when NO persisted snapshot exists at all
+        if (existingJob?.error && existingJob.scheduler.consecutiveFailures > 0) {
+          setSyncError(existingJob.error);
+          setConnectionStatus('error');
           return;
         }
 
-        // Fresh password login: trigger a live Bulk Export sync once
+        const shouldBootstrapFirstExport = authOriginRef.current === 'login' || !existingJob?.hasCachedData;
         authOriginRef.current = 'restored';
-        await syncData('login');
+        if (shouldBootstrapFirstExport && !existingJob?.hasCachedData) {
+          await syncData('login');
+          return;
+        }
+
+        setConnectionStatus('disconnected');
       } catch (err) {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
