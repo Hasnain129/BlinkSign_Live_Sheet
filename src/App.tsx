@@ -963,17 +963,15 @@ export default function App() {
           <span className="py-1 whitespace-nowrap shrink-0 border-b-2 border-[#188038] text-slate-900">
             Spreadsheet
           </span>
-          {configStatus?.viewUrl && (
-            <a
-              href={configStatus.viewUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 py-1 hover:text-slate-900 whitespace-nowrap shrink-0"
-            >
-              Zoho View
-              <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
+          <a
+            href="https://analytics.zoho.com/open-view/1700113000087725444"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 py-1 hover:text-slate-900 whitespace-nowrap shrink-0"
+          >
+            Zoho View
+            <ExternalLink className="w-3 h-3" />
+          </a>
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
