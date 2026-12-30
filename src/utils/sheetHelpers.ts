@@ -19,6 +19,25 @@ export function formatCellDisplay(value: CellValue): string {
   return String(value);
 }
 
+/**
+ * Returns the trimmed original URL string when the cell holds a single valid HTTP/HTTPS URL
+ * (preserving query parameters and hash fragments verbatim), or null for empty/invalid/unsafe values.
+ */
+export function parseHttpUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 export function formatSyncTimestamp(isoString: string | null, timeZone?: string): string {
   if (!isoString) return 'Never';
   const date = new Date(isoString);

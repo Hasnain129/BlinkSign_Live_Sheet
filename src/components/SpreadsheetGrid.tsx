@@ -13,6 +13,7 @@ import {
   ArrowUp,
   Check,
   Copy,
+  ExternalLink,
   Filter,
   Loader2,
   Pencil,
@@ -32,6 +33,7 @@ import {
   formatRangeLabel,
   indexToColumnLetter,
   normalizeRange,
+  parseHttpUrl,
   rangeToTsv,
 } from '../utils/sheetHelpers';
 import { ColumnFilterPopover } from './ColumnFilterPopover';
@@ -152,6 +154,11 @@ export function SpreadsheetGrid({
     if (!row) return '';
     return formatCellDisplay(row.values[selection.start.col] ?? null);
   }, [selection, displayRows]);
+
+  const activeCellUrl = useMemo(
+    () => (activeCellValue ? parseHttpUrl(activeCellValue) : null),
+    [activeCellValue],
+  );
 
   const rawMatrixForCopy = useMemo(
     () => displayRows.map((r) => r.values),
@@ -473,9 +480,24 @@ export function SpreadsheetGrid({
             }
           }}
         >
-          <span className="truncate font-mono text-[12px] text-slate-800 select-text">
-            {selection ? activeCellValue : ''}
-          </span>
+          {selection && activeCellUrl ? (
+            <a
+              href={activeCellUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              title={activeCellUrl}
+              className="inline-flex items-center gap-1 min-w-0 max-w-full font-mono text-[12px] text-[#1a73e8] hover:text-[#1557b0] hover:underline focus:outline-none focus:underline select-text"
+            >
+              <span className="truncate">{activeCellValue}</span>
+              <ExternalLink className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+            </a>
+          ) : (
+            <span className="truncate font-mono text-[12px] text-slate-800 select-text">
+              {selection ? activeCellValue : ''}
+            </span>
+          )}
           {selection && activeColumn?.source === 'custom' && !activeCellValue && (
             <span className="text-[11px] text-slate-400 truncate select-none">
               {canEditCustomCells
@@ -746,6 +768,7 @@ export function SpreadsheetGrid({
                       const width = columnWidths[colIdx] ?? 150;
                       const raw = rowData[col.index] ?? null;
                       const display = formatCellDisplay(raw);
+                      const cellUrl = display ? parseHttpUrl(display) : null;
                       const isNumeric = col.dataType === 'number';
                       const isCustom = col.source === 'custom' && Boolean(col.customColumnId);
                       const isFirstCustom = colIdx === firstCustomColIndex;
@@ -809,11 +832,13 @@ export function SpreadsheetGrid({
                           title={
                             cellStatus?.state === 'error'
                               ? `Save failed: ${cellStatus.error ?? 'Retry editing'}`
-                              : display.length > 26
-                                ? display
-                                : isCustom
-                                  ? 'Double-click to edit'
-                                  : undefined
+                              : cellUrl
+                                ? cellUrl
+                                : display.length > 26
+                                  ? display
+                                  : isCustom
+                                    ? 'Double-click to edit'
+                                    : undefined
                           }
                           role="gridcell"
                         >
@@ -847,7 +872,27 @@ export function SpreadsheetGrid({
                             />
                           ) : (
                             <>
-                              <span className="truncate flex-1">{display}</span>
+                              {cellUrl ? (
+                                <a
+                                  href={cellUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  draggable={false}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  title={cellUrl}
+                                  className="inline-flex items-center gap-1 min-w-0 max-w-full text-[#1a73e8] hover:text-[#1557b0] hover:underline focus:outline-none focus:underline cursor-pointer"
+                                >
+                                  <span className="truncate">{display}</span>
+                                  <ExternalLink
+                                    className="w-3 h-3 shrink-0 opacity-75"
+                                    aria-hidden="true"
+                                  />
+                                </a>
+                              ) : (
+                                <span className="truncate flex-1">{display}</span>
+                              )}
                               {cellStatus?.state === 'saving' && (
                                 <Loader2
                                   className="w-3 h-3 text-[#1a73e8] animate-spin shrink-0 ml-1"

@@ -1050,8 +1050,11 @@ export default function App() {
           <div className="w-8 h-8 rounded-md bg-[#188038] text-white flex items-center justify-center shrink-0">
             <Table2 className="w-[18px] h-[18px]" aria-hidden="true" />
           </div>
-          <span className="text-[16px] font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            Zoho Live Sheet
+          <span
+            className="text-[15px] sm:text-[16px] font-semibold tracking-tight text-slate-900 truncate"
+            title="Blink Signs Bidding Project Analysis Database"
+          >
+            Blink Signs Bidding Project Analysis Database
           </span>
         </div>
 

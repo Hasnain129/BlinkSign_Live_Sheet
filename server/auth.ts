@@ -408,7 +408,7 @@ export function requireAppAuth(req: Request, res: Response, next: NextFunction):
       clearSessionCookie(res);
     }
     res.status(401).json({
-      error: 'Authorized application session required. Please unlock Zoho Live Sheet first.',
+      error: 'Authorized application session required. Please unlock Blink Signs Bidding Project Analysis Database first.',
       code: 'AUTH_REQUIRED',
     });
     return;

@@ -57,8 +57,8 @@ export function AccessGate({ bootstrapMode, onAuthenticated }: AccessGateProps) 
           <div className="w-9 h-9 rounded-lg bg-[#188038] flex items-center justify-center text-white shrink-0">
             <Table2 className="w-5 h-5" aria-hidden="true" />
           </div>
-          <span className="text-xl font-semibold tracking-tight text-slate-900">
-            Zoho Live Sheet
+          <span className="text-[17px] leading-snug font-semibold tracking-tight text-slate-900 text-center sm:text-left">
+            Blink Signs Bidding Project Analysis Database
           </span>
         </div>
 
