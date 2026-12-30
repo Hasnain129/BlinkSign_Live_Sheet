@@ -77,7 +77,7 @@ export function AccessGate({ bootstrapMode, onAuthenticated }: AccessGateProps) 
           <p className="text-sm text-slate-600 leading-relaxed mb-6">
             {isSetup
               ? 'Create a password to protect access to your private Zoho Analytics view and connection settings. For persistent enforcement across restarts, set APP_ACCESS_PASSWORD in Settings > Secrets.'
-              : 'Enter the application access password to view live Zoho Analytics data and manage server-side credentials.'}
+              : 'Enter the application access password to view live Blink Signs Bidding Project Analysis Database.'}
           </p>
 
           <form onSubmit={handleSubmit} className="space-y-4">
